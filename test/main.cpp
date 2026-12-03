@@ -2546,6 +2546,8 @@ TEST(MldsaTest, MalformedJwks) {
          "ML-DSA-44", "wrong length"},
         {"not-base64url", akp_jwk("bad", "ML-DSA-44", "+/" + pub44.substr(2)),
          "ML-DSA-44", "not valid base64url"},
+        {"excess-padding", akp_jwk("bad", "ML-DSA-44", pub44 + "===="),
+         "ML-DSA-44", "not valid base64url"},
         {"missing-pub",
          "{\"kty\": \"AKP\", \"alg\": \"ML-DSA-44\", \"kid\": "
          "\"bad\"}",
@@ -2564,6 +2566,20 @@ TEST(MldsaTest, MalformedJwks) {
         EXPECT_NE(err.find(c.expected_error), std::string::npos)
             << c.name << ": got \"" << err << "\"";
     }
+}
+
+TEST(MldsaTest, CanonicalPaddingAccepted) {
+    // "pub" with exactly the standard base64url padding is tolerated (as for
+    // EC keys); the JWK must get past the encoding checks.
+    std::string pub44 = b64url_encode(filler_bytes(1312));
+    ASSERT_EQ(pub44.size() % 4, 2u);
+    const std::string issuer = mldsa_issuer("canonical-padding");
+    set_jwks(issuer, jwks_of({akp_jwk("pad", "ML-DSA-44", pub44 + "==")}));
+    std::string err =
+        verify_token(fake_token("ML-DSA-44", "pad", issuer, 2420));
+    EXPECT_NE(err, "");
+    EXPECT_EQ(err.find("base64url"), std::string::npos) << err;
+    EXPECT_EQ(err.find("wrong length"), std::string::npos) << err;
 }
 
 TEST(MldsaTest, KeyCreateEcKeyWithMldsaName) {
@@ -2696,6 +2712,60 @@ TEST(MldsaTest, GenerateJwksTool) {
             sign_token(std::string("tool-") + alg, alg, pub, priv, issuer);
         EXPECT_EQ(verify_token(token), "") << alg;
     }
+}
+
+TEST(GenerateJwksTest, KidEscapingAndPrivateKeyPermissions) {
+    scitokens_test::SecureTempDir dir("generate_jwks_security_");
+    ASSERT_TRUE(dir.valid());
+    const std::string tool = SCITOKENS_GENERATE_JWKS_PATH;
+    const std::string jwks = dir.path() + "/jwks.json";
+    const std::string pub = dir.path() + "/public.pem";
+    const std::string priv = dir.path() + "/private.pem";
+    auto slurp = [](const std::string &path) {
+        std::ifstream ifs(path);
+        return std::string((std::istreambuf_iterator<char>(ifs)),
+                           std::istreambuf_iterator<char>());
+    };
+
+    // An existing, world-readable private key file must end up 0600.
+    {
+        std::ofstream old(priv);
+        old << "old contents\n";
+    }
+    ASSERT_EQ(chmod(priv.c_str(), 0644), 0);
+
+    // A key ID with a quote and a backslash must stay valid JSON.
+    const std::string kid = "a\"b\\c";
+    std::string cmd = "'" + tool + "' --kid 'a\"b\\c' --jwks '" + jwks +
+                      "' --private '" + priv + "' --public '" + pub +
+                      "' > /dev/null 2>&1";
+    ASSERT_EQ(system(cmd.c_str()), 0) << cmd;
+
+    picojson::value json;
+    std::string contents = slurp(jwks);
+    ASSERT_EQ(picojson::parse(json, contents), "") << contents;
+    EXPECT_EQ(json.get("keys").get(0).get("kid").to_str(), kid);
+
+    struct stat st;
+    ASSERT_EQ(stat(priv.c_str(), &st), 0);
+    EXPECT_EQ(st.st_mode & 0777, 0600u);
+    std::string key = slurp(priv);
+    EXPECT_EQ(key.find("old contents"), std::string::npos);
+    EXPECT_EQ(key.find("-----BEGIN PRIVATE KEY-----"), 0u);
+
+    // A symlink in place of the private key file is refused, and its target
+    // is left untouched.
+    const std::string target = dir.path() + "/target";
+    const std::string link = dir.path() + "/link.pem";
+    {
+        std::ofstream t(target);
+        t << "target contents\n";
+    }
+    ASSERT_EQ(symlink(target.c_str(), link.c_str()), 0);
+    cmd = "'" + tool + "' --kid k --jwks '" + jwks + "' --private '" + link +
+          "' --public '" + pub + "' > /dev/null 2>&1";
+    EXPECT_NE(system(cmd.c_str()), 0);
+    EXPECT_EQ(slurp(target), "target contents\n");
 }
 
 int main(int argc, char **argv) {

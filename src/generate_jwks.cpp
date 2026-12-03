@@ -1,3 +1,4 @@
+#include <cerrno>
 #include <cstdio>
 #include <cstring>
 #include <fcntl.h>
@@ -259,33 +260,100 @@ std::string generate_key_id(EVP_PKEY *pkey) {
     return oss.str();
 }
 
-#ifdef SCITOKENS_HAVE_MLDSA
+// Escape a string for use inside a JSON string literal.
+std::string json_escape(const std::string &in) {
+    std::string out;
+    out.reserve(in.size());
+    for (unsigned char c : in) {
+        switch (c) {
+        case '"':
+            out += "\\\"";
+            break;
+        case '\\':
+            out += "\\\\";
+            break;
+        case '\b':
+            out += "\\b";
+            break;
+        case '\f':
+            out += "\\f";
+            break;
+        case '\n':
+            out += "\\n";
+            break;
+        case '\r':
+            out += "\\r";
+            break;
+        case '\t':
+            out += "\\t";
+            break;
+        default:
+            if (c < 0x20) {
+                char buf[8];
+                snprintf(buf, sizeof(buf), "\\u%04x", c);
+                out += buf;
+            } else {
+                out += static_cast<char>(c);
+            }
+        }
+    }
+    return out;
+}
 
-// Write the private key PEM, creating the file with 0600 permissions first.
+// Write the private key PEM so that only its owner can read it, even when
+// the file already exists with wider permissions.  O_NOFOLLOW refuses a
+// symlink, and the permissions are fixed and the data written through the
+// descriptor that was opened and checked, so the path cannot be swapped
+// between those steps.
 bool write_private_pem_secure(const std::string &pem) {
-    int fd = open(g_private_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
+    const char *path = g_private_file.c_str();
+    int flags = O_WRONLY | O_CREAT | O_NOFOLLOW;
+#ifdef O_CLOEXEC
+    flags |= O_CLOEXEC;
+#endif
+    int fd = open(path, flags, S_IRUSR | S_IWUSR);
     if (fd < 0) {
-        fprintf(stderr, "Failed to create %s with secure permissions\n",
-                g_private_file.c_str());
+        fprintf(stderr, "Failed to open %s for writing: %s\n", path,
+                strerror(errno));
         return false;
     }
-    close(fd);
 
-    std::unique_ptr<BIO, decltype(&BIO_free_all)> priv_bio(
-        BIO_new_file(g_private_file.c_str(), "w"), BIO_free_all);
-    if (!priv_bio) {
-        fprintf(stderr, "Failed to open %s for writing\n",
-                g_private_file.c_str());
+    struct stat st;
+    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
+        fprintf(stderr,
+                "Refusing to write private key: %s is not a regular file\n",
+                path);
+        close(fd);
         return false;
     }
-    if (BIO_write(priv_bio.get(), pem.data(), static_cast<int>(pem.size())) !=
-            static_cast<int>(pem.size()) ||
-        BIO_flush(priv_bio.get()) != 1) {
-        fprintf(stderr, "Failed to write private key\n");
+    // Restrict permissions before truncating and writing the new key.
+    if (fchmod(fd, S_IRUSR | S_IWUSR) != 0 || ftruncate(fd, 0) != 0) {
+        fprintf(stderr, "Failed to secure %s: %s\n", path, strerror(errno));
+        close(fd);
+        return false;
+    }
+    size_t written = 0;
+    while (written < pem.size()) {
+        ssize_t n = write(fd, pem.data() + written, pem.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            fprintf(stderr, "Failed to write private key: %s\n",
+                    strerror(errno));
+            close(fd);
+            return false;
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (close(fd) != 0) {
+        fprintf(stderr, "Failed to write private key: %s\n", strerror(errno));
         return false;
     }
     return true;
 }
+
+#ifdef SCITOKENS_HAVE_MLDSA
 
 struct MldsaParams {
     const char *name;
@@ -424,7 +492,7 @@ int run_mldsa(const MldsaParams &params) {
     jwks_out << "      \"alg\": \"" << params.name << "\",\n";
     jwks_out << "      \"kty\": \"AKP\",\n";
     jwks_out << "      \"use\": \"sig\",\n";
-    jwks_out << "      \"kid\": \"" << g_kid << "\",\n";
+    jwks_out << "      \"kid\": \"" << json_escape(g_kid) << "\",\n";
     jwks_out << "      \"pub\": \"" << pub_b64 << "\"\n";
     jwks_out << "    }\n";
     jwks_out << "  ]\n";
@@ -570,7 +638,7 @@ int main(int argc, char *argv[]) {
     jwks_out << "      \"kty\": \"EC\",\n";
     jwks_out << "      \"use\": \"sig\",\n";
     jwks_out << "      \"crv\": \"P-256\",\n";
-    jwks_out << "      \"kid\": \"" << g_kid << "\",\n";
+    jwks_out << "      \"kid\": \"" << json_escape(g_kid) << "\",\n";
     jwks_out << "      \"x\": \"" << x_coord << "\",\n";
     jwks_out << "      \"y\": \"" << y_coord << "\"\n";
     jwks_out << "    }\n";
@@ -596,26 +664,25 @@ int main(int argc, char *argv[]) {
     printf("Public key written to: %s\n", g_public_file.c_str());
 
     // Write private key PEM with secure permissions (0600)
-    // First, create the file with restrictive permissions
-    int fd = open(g_private_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) {
-        fprintf(stderr, "Failed to create %s with secure permissions\n",
-                g_private_file.c_str());
-        return 1;
-    }
-    close(fd);
-
-    std::unique_ptr<BIO, decltype(&BIO_free_all)> priv_bio(
-        BIO_new_file(g_private_file.c_str(), "w"), BIO_free_all);
-    if (!priv_bio) {
-        fprintf(stderr, "Failed to open %s for writing\n",
-                g_private_file.c_str());
-        return 1;
-    }
-
-    if (PEM_write_bio_PrivateKey(priv_bio.get(), pkey_ptr.get(), nullptr,
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> priv_bio(BIO_new(BIO_s_mem()),
+                                                           BIO_free_all);
+    if (!priv_bio ||
+        PEM_write_bio_PrivateKey(priv_bio.get(), pkey_ptr.get(), nullptr,
                                  nullptr, 0, nullptr, nullptr) != 1) {
         fprintf(stderr, "Failed to write private key\n");
+        return 1;
+    }
+    char *priv_data = nullptr;
+    long priv_len = BIO_get_mem_data(priv_bio.get(), &priv_data);
+    if (priv_len <= 0 || !priv_data) {
+        fprintf(stderr, "Failed to write private key\n");
+        return 1;
+    }
+    std::string private_pem(priv_data, priv_len);
+    OPENSSL_cleanse(priv_data, priv_len);
+    bool wrote = write_private_pem_secure(private_pem);
+    OPENSSL_cleanse(&private_pem[0], private_pem.size());
+    if (!wrote) {
         return 1;
     }
 

@@ -559,8 +559,9 @@ std::string mldsa_pem_from_jwk(const picojson::value::object &key_obj,
         throw JsonException("AKP key is missing the \"pub\" value");
     }
     std::string pub_b64 = iter->second.get<std::string>();
-    // Tolerate trailing padding, as the EC path does, but otherwise require
-    // canonical base64url.
+    // Require canonical base64url: unpadded, or (as the EC path tolerates)
+    // with exactly the standard padding.  Anything else, including extra
+    // padding, is rejected.
     std::string pub_unpadded =
         pub_b64.substr(0, pub_b64.find_last_not_of('=') + 1);
     std::string raw_pub;
@@ -569,7 +570,10 @@ std::string mldsa_pem_from_jwk(const picojson::value::object &key_obj,
     } catch (const std::exception &) {
         throw JsonException("AKP key \"pub\" value is not valid base64url");
     }
-    if (b64url_encode_nopadding(raw_pub) != pub_unpadded) {
+    std::string canonical = b64url_encode_nopadding(raw_pub);
+    std::string canonical_padded =
+        canonical + std::string((4 - canonical.size() % 4) % 4, '=');
+    if (pub_b64 != canonical && pub_b64 != canonical_padded) {
         throw JsonException("AKP key \"pub\" value is not valid base64url");
     }
     if (raw_pub.size() != params->public_key_len) {
