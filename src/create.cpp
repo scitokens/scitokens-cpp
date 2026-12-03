@@ -15,7 +15,7 @@ namespace {
 const char usage[] =
     "\n"
     "Syntax: %s [--cred cred_file] [--key key_file] [--keyid kid]\n"
-    "           [--claim key=val] ...\n"
+    "           [--alg algorithm] [--claim key=val] ...\n"
     "\n"
     " Options\n"
     "    -h | --help                        Display usage\n"
@@ -24,6 +24,9 @@ const char usage[] =
     "    -k | --key             <key_file>  File containing the signing "
     "private key.\n"
     "    -K | --keyid                <kid>  Name of the token key.\n"
+    "    -a | --alg            <algorithm>  Signing algorithm: ES256, RS256,\n"
+    "                                       ML-DSA-44, ML-DSA-65 or ML-DSA-87\n"
+    "                                       (default: \"ES256\").\n"
     "    -i | --issuer            <issuer>  Issuer for the token.\n"
     "    -p | --profile          <profile>  Token profile (wlcg, scitokens1, "
     "scitokens2, atjwt).\n"
@@ -33,14 +36,16 @@ const struct option long_options[] = {{"help", no_argument, NULL, 'h'},
                                       {"cred", required_argument, NULL, 'c'},
                                       {"key", required_argument, NULL, 'k'},
                                       {"keyid", required_argument, NULL, 'K'},
+                                      {"alg", required_argument, NULL, 'a'},
                                       {"issuer", required_argument, NULL, 'i'},
                                       {"claim", required_argument, NULL, 'C'},
                                       {"profile", required_argument, NULL, 'p'},
                                       {0, 0, 0, 0}};
 
-const char short_options[] = "hc:k:K:i:C:p:";
+const char short_options[] = "hc:k:K:a:i:C:p:";
 
 std::string g_cred, g_key, g_kid, g_issuer, g_profile;
+std::string g_alg = "ES256";
 std::vector<std::string> g_claims;
 
 int init_arguments(int argc, char *argv[]) {
@@ -61,6 +66,9 @@ int init_arguments(int argc, char *argv[]) {
             break;
         case 'K':
             g_kid = optarg;
+            break;
+        case 'a':
+            g_alg = optarg;
             break;
         case 'i':
             g_issuer = optarg;
@@ -128,9 +136,9 @@ int main(int argc, char *argv[]) {
                                 (std::istreambuf_iterator<char>()));
 
     char *err_msg;
-    auto key_raw =
-        scitoken_key_create(g_kid.c_str(), "ES256", public_contents.c_str(),
-                            private_contents.c_str(), &err_msg);
+    auto key_raw = scitoken_key_create(g_kid.c_str(), g_alg.c_str(),
+                                       public_contents.c_str(),
+                                       private_contents.c_str(), &err_msg);
     std::unique_ptr<void, decltype(&scitoken_key_destroy)> key(
         key_raw, scitoken_key_destroy);
     if (key_raw == nullptr) {
