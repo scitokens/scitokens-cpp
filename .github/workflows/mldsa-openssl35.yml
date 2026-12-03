@@ -1,0 +1,91 @@
+# Build and test on distributions with OpenSSL 3.5 or later, where the
+# ML-DSA (RFC 9964) tests must run.  SCITOKENS_REQUIRE_MLDSA makes those tests
+# fail, rather than return early, if ML-DSA turns out to be unavailable.
+#
+# The other workflows (OpenSSL 3.0 on Ubuntu, OpenSSL 1.1.1 on EL8) exercise
+# the "ML-DSA unsupported" path.
+name: ML-DSA (OpenSSL 3.5+)
+
+on:
+  pull_request:
+    branches:
+      - master
+  push:
+    branches:
+      - master
+
+env:
+  BUILD_TYPE: Release
+
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - image: almalinux:10
+            family: el
+          # EL 9.7 and later ship OpenSSL 3.5.
+          - image: almalinux:9
+            family: el
+          - image: debian:trixie
+            family: debian
+
+    runs-on: ubuntu-latest
+    container:
+      image: ${{ matrix.image }}
+    name: ML-DSA on ${{ matrix.image }}
+
+    env:
+      SCITOKENS_REQUIRE_MLDSA: "1"
+
+    steps:
+    - name: Install dependencies (EL)
+      if: matrix.family == 'el'
+      run: |
+        dnf install -y dnf-plugins-core
+        dnf config-manager --set-enabled crb
+        dnf install -y epel-release
+        dnf install -y gcc-c++ cmake make git openssl openssl-devel \
+          libcurl-devel sqlite-devel libuuid-devel python3 gtest-devel \
+          crypto-policies-scripts pkgconf-pkg-config
+
+    - name: Install dependencies (Debian)
+      if: matrix.family == 'debian'
+      run: |
+        apt-get update
+        apt-get install -y g++ cmake make git openssl libssl-dev sqlite3 \
+          libsqlite3-dev libcurl4-openssl-dev uuid-dev libgtest-dev python3 \
+          pkg-config
+
+    - uses: actions/checkout@v4
+      with:
+        submodules: recursive
+
+    - name: Show OpenSSL version and ML-DSA support
+      run: |
+        openssl version
+        if command -v update-crypto-policies >/dev/null; then
+          echo "Crypto policy: $(update-crypto-policies --show)"
+        fi
+        openssl list -signature-algorithms | grep -i ml-dsa
+
+    - name: Configure CMake
+      run: cmake -S . -B build -DCMAKE_BUILD_TYPE=$BUILD_TYPE -DSCITOKENS_BUILD_UNITTESTS=ON -DSCITOKENS_EXTERNAL_GTEST=ON
+
+    - name: Build
+      run: cmake --build build --config $BUILD_TYPE -j "$(nproc)"
+
+    - name: Test
+      run: cd build && ctest -C $BUILD_TYPE --output-on-failure
+
+    - name: Generate an ML-DSA-44 key and token
+      run: |
+        cd build
+        ./scitokens-generate-jwks --alg ML-DSA-44 --kid ci-mldsa \
+          --jwks mldsa-jwks.json --private mldsa-priv.pem --public mldsa-pub.pem
+        cat mldsa-jwks.json | head -c 200; echo
+        TOKEN=$(./scitokens-create --alg ML-DSA-44 --cred mldsa-pub.pem \
+          --key mldsa-priv.pem --keyid ci-mldsa \
+          --issuer https://ci.example.org --claim sub=ci)
+        echo "ML-DSA-44 token size: ${#TOKEN} bytes"
