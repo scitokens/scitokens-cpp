@@ -595,6 +595,68 @@ TEST_F(IntegrationTest, VerifyTokenWithJWKSDiscovery) {
     EXPECT_STREQ(value, "read:/test");
 }
 
+// End-to-end ML-DSA-44: the issuer publishes an ES256 and an ML-DSA-44 key
+// over HTTPS; a token signed with the ML-DSA key verifies via discovery.
+TEST_F(IntegrationTest, VerifyMldsaTokenWithJWKSDiscovery) {
+    const std::string key_file =
+        TestEnvironment::getInstance().get("MLDSA_SIGNING_KEY");
+    const std::string pub_file =
+        TestEnvironment::getInstance().get("MLDSA_SIGNING_PUB");
+    if (key_file.empty() || pub_file.empty()) {
+        const char *require = getenv("SCITOKENS_REQUIRE_MLDSA");
+        if (require && *require && std::string(require) != "0") {
+            FAIL() << "No ML-DSA key was generated, but "
+                      "SCITOKENS_REQUIRE_MLDSA is set";
+        }
+        std::cout << "[     NOTE ] ML-DSA not supported by this build; "
+                     "skipping"
+                  << std::endl;
+        return;
+    }
+    std::ifstream priv_ifs(key_file);
+    std::string priv((std::istreambuf_iterator<char>(priv_ifs)),
+                     std::istreambuf_iterator<char>());
+    std::ifstream pub_ifs(pub_file);
+    std::string pub((std::istreambuf_iterator<char>(pub_ifs)),
+                    std::istreambuf_iterator<char>());
+
+    char *err_msg = nullptr;
+    std::unique_ptr<void, decltype(&scitoken_key_destroy)> key(
+        scitoken_key_create("test-key-mldsa44", "ML-DSA-44", pub.c_str(),
+                            priv.c_str(), &err_msg),
+        scitoken_key_destroy);
+    ASSERT_TRUE(key.get() != nullptr) << (err_msg ? err_msg : "");
+
+    std::unique_ptr<void, decltype(&scitoken_destroy)> token(
+        scitoken_create(key.get()), scitoken_destroy);
+    ASSERT_EQ(scitoken_set_claim_string(token.get(), "iss", issuer_url_.c_str(),
+                                        &err_msg),
+              0);
+    ASSERT_EQ(scitoken_set_claim_string(token.get(), "sub", "mldsa-subject",
+                                        &err_msg),
+              0);
+    scitoken_set_lifetime(token.get(), 3600);
+
+    char *token_value = nullptr;
+    ASSERT_EQ(scitoken_serialize(token.get(), &token_value, &err_msg), 0)
+        << (err_msg ? err_msg : "");
+    std::unique_ptr<char, decltype(&free)> token_value_ptr(token_value, free);
+
+    std::unique_ptr<void, decltype(&scitoken_destroy)> verify_token(
+        scitoken_create(nullptr), scitoken_destroy);
+    int rv = scitoken_deserialize_v2(token_value, verify_token.get(), nullptr,
+                                     &err_msg);
+    ASSERT_EQ(rv, 0) << "Failed to verify ML-DSA token: "
+                     << (err_msg ? err_msg : "unknown error");
+
+    char *value = nullptr;
+    ASSERT_EQ(
+        scitoken_get_claim_string(verify_token.get(), "sub", &value, &err_msg),
+        0);
+    std::unique_ptr<char, decltype(&free)> value_ptr(value, free);
+    EXPECT_STREQ(value, "mldsa-subject");
+}
+
 TEST_F(IntegrationTest, EnforcerWithDynamicIssuer) {
     char *err_msg = nullptr;
 

@@ -1,11 +1,22 @@
 #include "../src/scitokens.h"
+#include "../src/scitokens_mldsa.h"
+#include "mldsa_rfc9964_vectors.h"
 #include "test_utils.h"
 
+#include <algorithm>
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <fstream>
 #include <gtest/gtest.h>
+#include <iostream>
 #include <memory>
+#include <openssl/bio.h>
+#include <openssl/evp.h>
+#include <openssl/pem.h>
+#ifdef SCITOKENS_HAVE_MLDSA
+#include <openssl/core_names.h>
+#endif
 #ifndef PICOJSON_USE_INT64
 #define PICOJSON_USE_INT64
 #endif
@@ -2002,6 +2013,684 @@ TEST_F(PerOperationStateTest, AclsDoNotCarryOverBetweenCalls) {
     free(err_msg);
     ASSERT_EQ(generate(m_enf.get(), pub, acls, err), 0) << err;
     EXPECT_EQ(acls, expected);
+}
+
+// ---------------------------------------------------------------------------
+// ML-DSA (RFC 9964) tests.
+//
+// Tests that need ML-DSA signing return early (with a note) when this build or
+// the libcrypto it runs against lacks ML-DSA, unless SCITOKENS_REQUIRE_MLDSA
+// is set, in which case they fail.  Tests of JWK validation and of the
+// "unsupported" behaviour run everywhere.
+// ---------------------------------------------------------------------------
+
+namespace {
+
+const char *const kMldsaAlgs[] = {"ML-DSA-44", "ML-DSA-65", "ML-DSA-87"};
+
+struct MldsaSizes {
+    const char *alg;
+    size_t pub_len;
+    size_t sig_len;
+    unsigned char oid_last_byte;
+};
+
+const MldsaSizes kMldsaSizes[] = {{"ML-DSA-44", 1312, 2420, 0x11},
+                                  {"ML-DSA-65", 1952, 3309, 0x12},
+                                  {"ML-DSA-87", 2592, 4627, 0x13}};
+
+const MldsaSizes &mldsa_sizes(const std::string &alg) {
+    for (const auto &sizes : kMldsaSizes) {
+        if (alg == sizes.alg) {
+            return sizes;
+        }
+    }
+    throw std::runtime_error("unknown ML-DSA algorithm " + alg);
+}
+
+bool mldsa_required() {
+    const char *env = getenv("SCITOKENS_REQUIRE_MLDSA");
+    return env && *env && strcmp(env, "0") != 0;
+}
+
+bool test_mldsa_supported(const std::string &alg) {
+#ifdef SCITOKENS_HAVE_MLDSA
+    EVP_SIGNATURE *sig = EVP_SIGNATURE_fetch(nullptr, alg.c_str(), nullptr);
+    bool supported = sig != nullptr;
+    EVP_SIGNATURE_free(sig);
+    return supported;
+#else
+    (void)alg;
+    return false;
+#endif
+}
+
+bool any_mldsa_supported() {
+    for (const char *alg : kMldsaAlgs) {
+        if (test_mldsa_supported(alg)) {
+            return true;
+        }
+    }
+    return false;
+}
+
+// Return early from a test when `alg` cannot be used here (fail instead if
+// SCITOKENS_REQUIRE_MLDSA is set).
+#define MLDSA_REQUIRE_SUPPORT(alg)                                             \
+    do {                                                                       \
+        if (!test_mldsa_supported(alg)) {                                      \
+            if (mldsa_required()) {                                            \
+                FAIL() << (alg) << " is not supported here, but "              \
+                       << "SCITOKENS_REQUIRE_MLDSA is set";                    \
+            }                                                                  \
+            std::cout << "[     NOTE ] " << (alg)                              \
+                      << " not supported by this OpenSSL; skipping"            \
+                      << std::endl;                                            \
+            return;                                                            \
+        }                                                                      \
+    } while (0)
+
+std::string b64url_encode(const std::string &data) {
+    static const char chars[] =
+        "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    std::string out;
+    for (size_t i = 0; i < data.size(); i += 3) {
+        unsigned int val = static_cast<unsigned char>(data[i]) << 16;
+        if (i + 1 < data.size())
+            val |= static_cast<unsigned char>(data[i + 1]) << 8;
+        if (i + 2 < data.size())
+            val |= static_cast<unsigned char>(data[i + 2]);
+        out.push_back(chars[(val >> 18) & 0x3F]);
+        out.push_back(chars[(val >> 12) & 0x3F]);
+        if (i + 1 < data.size())
+            out.push_back(chars[(val >> 6) & 0x3F]);
+        if (i + 2 < data.size())
+            out.push_back(chars[val & 0x3F]);
+    }
+    return out;
+}
+
+// Deterministic filler bytes; any byte string of the right length is a
+// well-formed ML-DSA public key encoding.
+std::string filler_bytes(size_t len, unsigned char start = 7) {
+    std::string out(len, '\0');
+    unsigned char value = start;
+    for (size_t i = 0; i < len; i++) {
+        value = static_cast<unsigned char>(value * 31 + 17);
+        out[i] = static_cast<char>(value);
+    }
+    return out;
+}
+
+std::string akp_jwk(const std::string &kid, const std::string &alg,
+                    const std::string &pub_b64, const std::string &extra = "") {
+    std::string jwk = "{\"kty\": \"AKP\", ";
+    if (!alg.empty()) {
+        jwk += "\"alg\": \"" + alg + "\", ";
+    }
+    return jwk + "\"use\": \"sig\", \"kid\": \"" + kid + "\", \"pub\": \"" +
+           pub_b64 + "\"" + extra + "}";
+}
+
+std::string jwks_of(const std::vector<std::string> &keys) {
+    std::string out = "{\"keys\": [";
+    for (size_t i = 0; i < keys.size(); i++) {
+        out += (i ? ", " : "") + keys[i];
+    }
+    return out + "]}";
+}
+
+// The ES256 JWK for ec_public, as the library itself serializes it.
+std::string ec_public_jwk(const std::string &kid) {
+    const std::string tmp_issuer = "https://mldsa.example.org/ec-jwk-helper";
+    char *err_msg = nullptr;
+    if (scitoken_store_public_ec_key(tmp_issuer.c_str(), kid.c_str(), ec_public,
+                                     &err_msg) != 0) {
+        std::string err = err_msg ? err_msg : "";
+        free(err_msg);
+        throw std::runtime_error("scitoken_store_public_ec_key: " + err);
+    }
+    char *jwks = nullptr;
+    if (keycache_get_cached_jwks(tmp_issuer.c_str(), &jwks, &err_msg) != 0) {
+        std::string err = err_msg ? err_msg : "";
+        free(err_msg);
+        throw std::runtime_error("keycache_get_cached_jwks: " + err);
+    }
+    picojson::value json;
+    std::string parse_err = picojson::parse(json, jwks);
+    free(jwks);
+    if (!parse_err.empty()) {
+        throw std::runtime_error("bad JWKS: " + parse_err);
+    }
+    return json.get("keys").get(0).serialize();
+}
+
+void set_jwks(const std::string &issuer, const std::string &jwks) {
+    char *err_msg = nullptr;
+    int rv = keycache_set_jwks(issuer.c_str(), jwks.c_str(), &err_msg);
+    std::string err = err_msg ? err_msg : "";
+    free(err_msg);
+    ASSERT_EQ(rv, 0) << err;
+}
+
+// Deserialize (and verify) a token; returns "" on success, else the error.
+std::string verify_token(const std::string &token) {
+    std::unique_ptr<void, decltype(&scitoken_destroy)> read_token(
+        scitoken_create(nullptr), scitoken_destroy);
+    char *err_msg = nullptr;
+    int rv = scitoken_deserialize_v2(token.c_str(), read_token.get(), nullptr,
+                                     &err_msg);
+    std::string err = err_msg ? err_msg : "(no error message)";
+    free(err_msg);
+    return rv == 0 ? "" : err;
+}
+
+// Sign a SciToken for `issuer` with the given key.
+std::string sign_token(const std::string &kid, const std::string &alg,
+                       const std::string &pub_pem, const std::string &priv_pem,
+                       const std::string &issuer,
+                       const std::string &sub = "mldsa-user") {
+    char *err_msg = nullptr;
+    std::unique_ptr<void, decltype(&scitoken_key_destroy)> key(
+        scitoken_key_create(kid.c_str(), alg.c_str(), pub_pem.c_str(),
+                            priv_pem.c_str(), &err_msg),
+        scitoken_key_destroy);
+    if (!key) {
+        std::string err = err_msg ? err_msg : "";
+        free(err_msg);
+        throw std::runtime_error("scitoken_key_create: " + err);
+    }
+    std::unique_ptr<void, decltype(&scitoken_destroy)> token(
+        scitoken_create(key.get()), scitoken_destroy);
+    if (scitoken_set_claim_string(token.get(), "iss", issuer.c_str(),
+                                  &err_msg) != 0 ||
+        scitoken_set_claim_string(token.get(), "sub", sub.c_str(), &err_msg) !=
+            0 ||
+        scitoken_set_claim_string(token.get(), "scope", "read:/mldsa",
+                                  &err_msg) != 0) {
+        std::string err = err_msg ? err_msg : "";
+        free(err_msg);
+        throw std::runtime_error("scitoken_set_claim_string: " + err);
+    }
+    scitoken_set_lifetime(token.get(), 60);
+    char *value = nullptr;
+    if (scitoken_serialize(token.get(), &value, &err_msg) != 0) {
+        std::string err = err_msg ? err_msg : "";
+        free(err_msg);
+        throw std::runtime_error("scitoken_serialize: " + err);
+    }
+    std::string result(value);
+    free(value);
+    return result;
+}
+
+// A token whose header names `alg`/`kid` and whose signature is `sig_len`
+// filler bytes.  Used where verification must fail before (or regardless of)
+// checking the signature, so it works on platforms without ML-DSA.
+std::string fake_token(const std::string &alg, const std::string &kid,
+                       const std::string &issuer, size_t sig_len) {
+    std::string header =
+        "{\"alg\":\"" + alg + "\",\"kid\":\"" + kid + "\",\"typ\":\"JWT\"}";
+    auto now = std::chrono::duration_cast<std::chrono::seconds>(
+                   std::chrono::system_clock::now().time_since_epoch())
+                   .count();
+    std::string payload =
+        "{\"iss\":\"" + issuer +
+        "\",\"sub\":\"mldsa-user\",\"iat\":" + std::to_string(now) +
+        ",\"exp\":" + std::to_string(now + 60) + "}";
+    return b64url_encode(header) + "." + b64url_encode(payload) + "." +
+           b64url_encode(filler_bytes(sig_len, 3));
+}
+
+std::string base64url_decode_segment(const std::string &token, int index) {
+    auto decoded = jwt::decode(token);
+    if (index == 2) {
+        return decoded.get_signature();
+    }
+    return index == 0 ? decoded.get_header() : decoded.get_payload();
+}
+
+#ifdef SCITOKENS_HAVE_MLDSA
+
+struct MldsaTestKey {
+    std::string alg;
+    std::string pub_pem;
+    std::string priv_pem;
+    std::string pub_b64;
+};
+
+std::string bio_to_string(BIO *bio) {
+    char *data = nullptr;
+    long len = BIO_get_mem_data(bio, &data);
+    return std::string(data, len > 0 ? len : 0);
+}
+
+MldsaTestKey key_from_pkey(const std::string &alg, EVP_PKEY *pkey) {
+    MldsaTestKey key;
+    key.alg = alg;
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> pub_bio(BIO_new(BIO_s_mem()),
+                                                          BIO_free_all);
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> priv_bio(BIO_new(BIO_s_mem()),
+                                                           BIO_free_all);
+    if (PEM_write_bio_PUBKEY(pub_bio.get(), pkey) != 1 ||
+        PEM_write_bio_PrivateKey(priv_bio.get(), pkey, nullptr, nullptr, 0,
+                                 nullptr, nullptr) != 1) {
+        throw std::runtime_error("failed to write ML-DSA test key");
+    }
+    key.pub_pem = bio_to_string(pub_bio.get());
+    key.priv_pem = bio_to_string(priv_bio.get());
+
+    std::string raw(mldsa_sizes(alg).pub_len, '\0');
+    size_t raw_len = 0;
+    if (EVP_PKEY_get_octet_string_param(
+            pkey, OSSL_PKEY_PARAM_PUB_KEY,
+            reinterpret_cast<unsigned char *>(&raw[0]), raw.size(),
+            &raw_len) != 1 ||
+        raw_len != raw.size()) {
+        throw std::runtime_error("failed to read ML-DSA public key");
+    }
+    key.pub_b64 = b64url_encode(raw);
+    return key;
+}
+
+MldsaTestKey generate_mldsa_key(const std::string &alg) {
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
+        EVP_PKEY_CTX_new_from_name(nullptr, alg.c_str(), nullptr),
+        EVP_PKEY_CTX_free);
+    EVP_PKEY *raw = nullptr;
+    if (!ctx || EVP_PKEY_keygen_init(ctx.get()) <= 0 ||
+        EVP_PKEY_keygen(ctx.get(), &raw) <= 0) {
+        throw std::runtime_error("failed to generate " + alg + " key");
+    }
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(raw,
+                                                             EVP_PKEY_free);
+    return key_from_pkey(alg, pkey.get());
+}
+
+// Seed-only PKCS#8 (RFC 9881) PEM for a 32-byte seed.
+std::string seed_only_pem(const std::string &alg, const std::string &seed) {
+    unsigned char der[54] = {0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06,
+                             0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                             0x03, 0x00, 0x04, 0x22, 0x80, 0x20};
+    der[17] = mldsa_sizes(alg).oid_last_byte;
+    memcpy(der + 22, seed.data(), 32);
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> bio(BIO_new(BIO_s_mem()),
+                                                      BIO_free_all);
+    if (PEM_write_bio(bio.get(), "PRIVATE KEY", "", der, sizeof(der)) <= 0) {
+        throw std::runtime_error("failed to write seed-only PEM");
+    }
+    return bio_to_string(bio.get());
+}
+
+MldsaTestKey key_from_private_pem(const std::string &alg,
+                                  const std::string &priv_pem) {
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> bio(
+        BIO_new_mem_buf(priv_pem.data(), static_cast<int>(priv_pem.size())),
+        BIO_free_all);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(
+        PEM_read_bio_PrivateKey(bio.get(), nullptr, nullptr, nullptr),
+        EVP_PKEY_free);
+    if (!pkey) {
+        throw std::runtime_error("failed to load " + alg + " private key");
+    }
+    MldsaTestKey key = key_from_pkey(alg, pkey.get());
+    key.priv_pem = priv_pem; // keep the original (e.g. seed-only) encoding
+    return key;
+}
+
+#endif // SCITOKENS_HAVE_MLDSA
+
+// Each case gets its own issuer so cached JWKS never leak between tests.
+std::string mldsa_issuer(const std::string &name) {
+    return "https://mldsa.example.org/" + name;
+}
+
+} // namespace
+
+#ifdef SCITOKENS_HAVE_MLDSA
+
+void mldsa_round_trip(const std::string &alg) {
+    MLDSA_REQUIRE_SUPPORT(alg);
+    const auto &sizes = mldsa_sizes(alg);
+    const std::string issuer = mldsa_issuer("roundtrip-" + alg);
+
+    MldsaTestKey key = generate_mldsa_key(alg);
+    set_jwks(issuer, jwks_of({akp_jwk("k1", alg, key.pub_b64)}));
+    std::string token =
+        sign_token("k1", alg, key.pub_pem, key.priv_pem, issuer);
+
+    EXPECT_EQ(jwt::decode(token).get_algorithm(), alg);
+    EXPECT_EQ(base64url_decode_segment(token, 2).size(), sizes.sig_len);
+    std::cout << "[     NOTE ] " << alg << " token size: " << token.size()
+              << " bytes" << std::endl;
+
+    EXPECT_EQ(verify_token(token), "");
+}
+
+TEST(MldsaTest, RoundTrip44) { mldsa_round_trip("ML-DSA-44"); }
+TEST(MldsaTest, RoundTrip65) { mldsa_round_trip("ML-DSA-65"); }
+TEST(MldsaTest, RoundTrip87) { mldsa_round_trip("ML-DSA-87"); }
+
+TEST(MldsaTest, Rfc9964ExampleKeys) {
+    // Sign with the RFC 9964 Appendix A all-zero seed and verify against the
+    // RFC's published public key.
+    for (const auto &vec : scitokens_test::rfc9964_vectors) {
+        const std::string alg = vec.alg;
+        MLDSA_REQUIRE_SUPPORT(alg);
+        const std::string issuer = mldsa_issuer("rfc9964-" + alg);
+        MldsaTestKey key =
+            key_from_private_pem(alg, seed_only_pem(alg, std::string(32, 0)));
+        EXPECT_EQ(key.pub_b64, vec.pub) << alg;
+
+        set_jwks(issuer, jwks_of({akp_jwk(vec.kid, alg, vec.pub)}));
+        // Seed-only private key, no public PEM.
+        std::string token = sign_token(vec.kid, alg, "", key.priv_pem, issuer);
+        EXPECT_EQ(verify_token(token), "") << alg;
+    }
+}
+
+TEST(MldsaTest, Tampering) {
+    const std::string alg = "ML-DSA-44";
+    MLDSA_REQUIRE_SUPPORT(alg);
+    const std::string issuer = mldsa_issuer("tamper");
+    MldsaTestKey key = generate_mldsa_key(alg);
+    set_jwks(issuer, jwks_of({akp_jwk("k1", alg, key.pub_b64)}));
+
+    std::string good =
+        sign_token("k1", alg, key.pub_pem, key.priv_pem, issuer, "alice");
+    std::string other =
+        sign_token("k1", alg, key.pub_pem, key.priv_pem, issuer, "mallory");
+    ASSERT_EQ(verify_token(good), "");
+    ASSERT_EQ(verify_token(other), "");
+
+    // Payload from another token, signature from the first.
+    auto dot1 = good.find('.');
+    auto dot2 = good.rfind('.');
+    auto other_dot1 = other.find('.');
+    auto other_dot2 = other.rfind('.');
+    std::string swapped =
+        good.substr(0, dot1 + 1) +
+        other.substr(other_dot1 + 1, other_dot2 - other_dot1 - 1) +
+        good.substr(dot2);
+    EXPECT_NE(verify_token(swapped).find("invalid signature"),
+              std::string::npos);
+
+    // One changed character in the middle of the signature.
+    std::string flipped = good;
+    size_t pos = dot2 + 1 + (good.size() - dot2) / 2;
+    flipped[pos] = flipped[pos] == 'A' ? 'B' : 'A';
+    EXPECT_NE(verify_token(flipped).find("invalid signature"),
+              std::string::npos);
+
+    // Truncated signature.
+    EXPECT_NE(verify_token(good.substr(0, good.size() - 4)), "");
+}
+
+TEST(MldsaTest, ParameterSetConfusion) {
+    // A token signed with ML-DSA-44 whose kid names an ML-DSA-65 key.
+    MLDSA_REQUIRE_SUPPORT("ML-DSA-44");
+    MLDSA_REQUIRE_SUPPORT("ML-DSA-65");
+    const std::string issuer = mldsa_issuer("param-confusion");
+    MldsaTestKey key44 = generate_mldsa_key("ML-DSA-44");
+    MldsaTestKey key65 = generate_mldsa_key("ML-DSA-65");
+    set_jwks(issuer, jwks_of({akp_jwk("k65", "ML-DSA-65", key65.pub_b64)}));
+    std::string token =
+        sign_token("k65", "ML-DSA-44", key44.pub_pem, key44.priv_pem, issuer);
+    EXPECT_NE(verify_token(token).find("wrong algorithm"), std::string::npos);
+}
+
+TEST(MldsaTest, KeyCreateParameterSetMismatch) {
+    MLDSA_REQUIRE_SUPPORT("ML-DSA-65");
+    MldsaTestKey key65 = generate_mldsa_key("ML-DSA-65");
+    char *err_msg = nullptr;
+    void *key = scitoken_key_create("k", "ML-DSA-44", key65.pub_pem.c_str(),
+                                    key65.priv_pem.c_str(), &err_msg);
+    EXPECT_EQ(key, nullptr);
+    ASSERT_NE(err_msg, nullptr);
+    EXPECT_NE(std::string(err_msg).find("ML-DSA-44"), std::string::npos)
+        << err_msg;
+    free(err_msg);
+    scitoken_key_destroy(key);
+
+    // Public key from a different ML-DSA-65 key pair.
+    MldsaTestKey other65 = generate_mldsa_key("ML-DSA-65");
+    err_msg = nullptr;
+    key = scitoken_key_create("k", "ML-DSA-65", other65.pub_pem.c_str(),
+                              key65.priv_pem.c_str(), &err_msg);
+    EXPECT_EQ(key, nullptr);
+    free(err_msg);
+    scitoken_key_destroy(key);
+}
+
+TEST(MldsaTest, DeserializeAsync) {
+    const std::string alg = "ML-DSA-44";
+    MLDSA_REQUIRE_SUPPORT(alg);
+    const std::string issuer = mldsa_issuer("async");
+    MldsaTestKey key = generate_mldsa_key(alg);
+    set_jwks(issuer, jwks_of({akp_jwk("k1", alg, key.pub_b64)}));
+    std::string token =
+        sign_token("k1", alg, key.pub_pem, key.priv_pem, issuer);
+
+    char *err_msg = nullptr;
+    SciToken scitoken = nullptr;
+    SciTokenStatus status = nullptr;
+    int rv = scitoken_deserialize_start(token.c_str(), &scitoken, nullptr,
+                                        &status, &err_msg);
+    ASSERT_EQ(rv, 0) << err_msg;
+    while (rv == 0 && status) {
+        rv = scitoken_deserialize_continue(&scitoken, &status, &err_msg);
+        ASSERT_EQ(rv, 0) << err_msg;
+    }
+    char *value = nullptr;
+    ASSERT_EQ(scitoken_get_claim_string(scitoken, "sub", &value, &err_msg), 0)
+        << err_msg;
+    EXPECT_STREQ(value, "mldsa-user");
+    free(value);
+    scitoken_destroy(scitoken);
+}
+
+#endif // SCITOKENS_HAVE_MLDSA
+
+TEST(MldsaTest, HeaderEs256KidPointsAtAkpKey) {
+    // An ES256 token whose kid names an ML-DSA key must not verify.
+    const std::string issuer = mldsa_issuer("es256-at-akp");
+    set_jwks(issuer, jwks_of({akp_jwk("akp", "ML-DSA-44",
+                                      b64url_encode(filler_bytes(1312)))}));
+    std::string token =
+        sign_token("akp", "ES256", ec_public, ec_private, issuer);
+    std::string err = verify_token(token);
+    EXPECT_NE(err, "");
+    if (test_mldsa_supported("ML-DSA-44")) {
+        EXPECT_NE(err.find("wrong algorithm"), std::string::npos) << err;
+    }
+}
+
+TEST(MldsaTest, HeaderMldsaKidPointsAtEcKey) {
+    // A token claiming ML-DSA-44 whose kid names an ES256 key must not
+    // verify (jwt-cpp only accepts the JWK's own algorithm).
+    const std::string issuer = mldsa_issuer("mldsa-at-ec");
+    set_jwks(issuer, jwks_of({ec_public_jwk("ec")}));
+    EXPECT_NE(verify_token(fake_token("ML-DSA-44", "ec", issuer, 2420))
+                  .find("wrong algorithm"),
+              std::string::npos);
+}
+
+TEST(MldsaTest, MalformedJwks) {
+    const std::string pub44 = b64url_encode(filler_bytes(1312));
+    struct Case {
+        const char *name;
+        std::string jwk;
+        std::string token_alg;
+        std::string expected_error;
+    };
+    std::string ec_as_mldsa = ec_public_jwk("bad");
+    // Turn the EC JWK into {"kty": "EC", "alg": "ML-DSA-44", ...}.
+    auto alg_pos = ec_as_mldsa.find("\"ES256\"");
+    ASSERT_NE(alg_pos, std::string::npos) << ec_as_mldsa;
+    ec_as_mldsa.replace(alg_pos, 7, "\"ML-DSA-44\"");
+
+    std::vector<Case> cases = {
+        {"no-alg", akp_jwk("bad", "", pub44), "ML-DSA-44",
+         "AKP keys must include \"alg\""},
+        {"priv", akp_jwk("bad", "ML-DSA-44", pub44, ", \"priv\": \"AAAA\""),
+         "ML-DSA-44", "must not contain the private key"},
+        {"short",
+         akp_jwk("bad", "ML-DSA-44", b64url_encode(filler_bytes(1311))),
+         "ML-DSA-44", "wrong length"},
+        {"long", akp_jwk("bad", "ML-DSA-44", b64url_encode(filler_bytes(1313))),
+         "ML-DSA-44", "wrong length"},
+        {"not-base64url", akp_jwk("bad", "ML-DSA-44", "+/" + pub44.substr(2)),
+         "ML-DSA-44", "not valid base64url"},
+        {"missing-pub",
+         "{\"kty\": \"AKP\", \"alg\": \"ML-DSA-44\", \"kid\": "
+         "\"bad\"}",
+         "ML-DSA-44", "missing the \"pub\""},
+        {"ec-with-mldsa-alg", ec_as_mldsa, "ML-DSA-44",
+         "must have key type \"AKP\""},
+        {"akp-with-es256-alg", akp_jwk("bad", "ES256", pub44), "ES256",
+         "non-ML-DSA algorithm"},
+    };
+    for (const auto &c : cases) {
+        const std::string issuer =
+            mldsa_issuer(std::string("malformed-") + c.name);
+        set_jwks(issuer, jwks_of({c.jwk}));
+        std::string err = verify_token(fake_token(
+            c.token_alg, "bad", issuer, c.token_alg == "ES256" ? 64 : 2420));
+        EXPECT_NE(err.find(c.expected_error), std::string::npos)
+            << c.name << ": got \"" << err << "\"";
+    }
+}
+
+TEST(MldsaTest, KeyCreateEcKeyWithMldsaName) {
+    for (const char *alg : kMldsaAlgs) {
+        char *err_msg = nullptr;
+        void *key =
+            scitoken_key_create("k", alg, ec_public, ec_private, &err_msg);
+        EXPECT_EQ(key, nullptr) << alg;
+        ASSERT_NE(err_msg, nullptr) << alg;
+        EXPECT_NE(std::string(err_msg).find(alg), std::string::npos) << err_msg;
+        free(err_msg);
+        scitoken_key_destroy(key);
+    }
+}
+
+TEST(MldsaTest, MixedJwks) {
+    // An issuer publishing both an ES256 and an ML-DSA-44 key: ES256 tokens
+    // must always verify; ML-DSA tokens verify only where supported, and
+    // otherwise fail with a clear error.
+    const std::string issuer = mldsa_issuer("mixed");
+    const std::string alg = "ML-DSA-44";
+    const bool supported = test_mldsa_supported(alg);
+    std::string mldsa_token;
+    std::string pub_b64 = b64url_encode(filler_bytes(1312));
+#ifdef SCITOKENS_HAVE_MLDSA
+    MldsaTestKey key;
+    if (supported) {
+        key = generate_mldsa_key(alg);
+        pub_b64 = key.pub_b64;
+    }
+#endif
+    set_jwks(issuer, jwks_of({ec_public_jwk("A"), akp_jwk("B", alg, pub_b64)}));
+
+    std::string es_token =
+        sign_token("A", "ES256", ec_public, ec_private, issuer);
+    EXPECT_EQ(verify_token(es_token), "");
+
+    if (supported) {
+#ifdef SCITOKENS_HAVE_MLDSA
+        mldsa_token = sign_token("B", alg, key.pub_pem, key.priv_pem, issuer);
+        EXPECT_EQ(verify_token(mldsa_token), "");
+#endif
+    } else {
+        if (mldsa_required()) {
+            FAIL() << alg << " not supported but SCITOKENS_REQUIRE_MLDSA set";
+        }
+        std::string err = verify_token(fake_token(alg, "B", issuer, 2420));
+        EXPECT_NE(err.find("requires OpenSSL 3.5"), std::string::npos) << err;
+    }
+    // ES256 still verifies after the ML-DSA key was used (or rejected).
+    EXPECT_EQ(verify_token(es_token), "");
+}
+
+TEST(MldsaTest, UnsupportedPlatform) {
+    if (any_mldsa_supported()) {
+        std::cout << "[     NOTE ] ML-DSA is supported here; the unsupported "
+                     "path is exercised on older OpenSSL builds"
+                  << std::endl;
+        return;
+    }
+    if (mldsa_required()) {
+        FAIL() << "ML-DSA not supported but SCITOKENS_REQUIRE_MLDSA is set";
+    }
+    for (const char *alg : kMldsaAlgs) {
+        char *err_msg = nullptr;
+        void *key = scitoken_key_create("k", alg, "", "dummy", &err_msg);
+        EXPECT_EQ(key, nullptr);
+        ASSERT_NE(err_msg, nullptr);
+        std::string err(err_msg);
+        free(err_msg);
+        EXPECT_NE(err.find(alg), std::string::npos) << err;
+        EXPECT_NE(err.find("OpenSSL 3.5"), std::string::npos) << err;
+    }
+}
+
+TEST(MldsaTest, GenerateJwksTool) {
+    scitokens_test::SecureTempDir dir("mldsa_generate_jwks_");
+    ASSERT_TRUE(dir.valid());
+    const std::string tool = SCITOKENS_GENERATE_JWKS_PATH;
+    for (const char *alg : kMldsaAlgs) {
+        const std::string prefix = dir.path() + "/" + alg;
+        const std::string cmd =
+            "'" + tool + "' --alg " + alg + " --kid tool-" + alg + " --jwks '" +
+            prefix + ".json' --private '" + prefix + ".priv' --public '" +
+            prefix + ".pub' > /dev/null 2>&1";
+        int status = system(cmd.c_str());
+        if (!test_mldsa_supported(alg)) {
+            EXPECT_NE(status, 0) << alg;
+            if (mldsa_required()) {
+                ADD_FAILURE() << alg << " not supported but "
+                              << "SCITOKENS_REQUIRE_MLDSA is set";
+            }
+            continue;
+        }
+        ASSERT_EQ(status, 0) << cmd;
+
+        auto slurp = [](const std::string &path) {
+            std::ifstream ifs(path);
+            return std::string((std::istreambuf_iterator<char>(ifs)),
+                               std::istreambuf_iterator<char>());
+        };
+        std::string jwks = slurp(prefix + ".json");
+        std::string priv = slurp(prefix + ".priv");
+        std::string pub = slurp(prefix + ".pub");
+
+        struct stat st;
+        ASSERT_EQ(stat((prefix + ".priv").c_str(), &st), 0);
+        EXPECT_EQ(st.st_mode & 0777, 0600u) << alg;
+
+        // Public JWKS only: AKP, the right alg, and no "priv".
+        picojson::value json;
+        ASSERT_EQ(picojson::parse(json, jwks), "") << jwks;
+        const auto &jwk = json.get("keys").get(0);
+        EXPECT_EQ(jwk.get("kty").to_str(), "AKP");
+        EXPECT_EQ(jwk.get("alg").to_str(), alg);
+        EXPECT_FALSE(jwk.contains("priv"));
+
+        // Seed-only PKCS#8: 54 bytes of DER, i.e. a two-line PEM body.
+        const std::string begin = "-----BEGIN PRIVATE KEY-----\n";
+        ASSERT_EQ(priv.compare(0, begin.size(), begin), 0) << alg;
+        std::string body = priv.substr(begin.size());
+        body = body.substr(0, body.find("-----END"));
+        body.erase(std::remove(body.begin(), body.end(), '\n'), body.end());
+        EXPECT_EQ(body.size(), 72u) << alg; // base64 of 54 bytes
+
+        // The generated key signs tokens that verify against the JWKS.
+        const std::string issuer = mldsa_issuer(std::string("tool-") + alg);
+        set_jwks(issuer, jwks);
+        std::string token =
+            sign_token(std::string("tool-") + alg, alg, pub, priv, issuer);
+        EXPECT_EQ(verify_token(token), "") << alg;
+    }
 }
 
 int main(int argc, char **argv) {

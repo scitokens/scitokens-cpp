@@ -14,6 +14,10 @@ endif()
 target_link_libraries(scitokens-gtest SciTokens "${LIBGTEST}" pthread)
 # main.cpp signs some test tokens directly with jwt-cpp, which needs OpenSSL.
 target_include_directories(scitokens-gtest PRIVATE ${LIBCRYPTO_INCLUDE_DIRS})
+# The ML-DSA tests run scitokens-generate-jwks.
+add_dependencies(scitokens-gtest scitokens-generate-jwks)
+target_compile_definitions(scitokens-gtest PRIVATE
+  SCITOKENS_GENERATE_JWKS_PATH="$<TARGET_FILE:scitokens-generate-jwks>")
 
 add_test(
   NAME
