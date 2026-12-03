@@ -167,6 +167,19 @@ SciTokenKey scitoken_key_create(const char *key_id, const char *alg,
         }
         return nullptr;
     }
+    // ML-DSA keys are validated up front so that an unsupported platform or
+    // a key that does not match the algorithm name is reported here rather
+    // than when the token is serialized.  RS256/ES256 are not checked here.
+    if (scitokens::mldsa::is_mldsa_alg(alg)) {
+        std::string check_err;
+        if (!scitokens::mldsa::check_signing_key(alg, public_contents,
+                                                 private_contents, check_err)) {
+            if (err_msg) {
+                *err_msg = strdup(check_err.c_str());
+            }
+            return nullptr;
+        }
+    }
     return new scitokens::SciTokenKey(key_id, alg, public_contents,
                                       private_contents);
 }
