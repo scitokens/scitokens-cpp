@@ -12,6 +12,7 @@
 #include <iostream>
 #include <memory>
 #include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #ifdef SCITOKENS_HAVE_MLDSA
@@ -2415,12 +2416,16 @@ TEST(MldsaTest, Tampering) {
     EXPECT_NE(verify_token(swapped).find("invalid signature"),
               std::string::npos);
 
-    // One changed character in the middle of the signature.
+    // One changed character in the middle of the signature.  The failure
+    // must not leave entries on the thread's OpenSSL error queue, which would
+    // confuse the host application's own OpenSSL calls.
     std::string flipped = good;
     size_t pos = dot2 + 1 + (good.size() - dot2) / 2;
     flipped[pos] = flipped[pos] == 'A' ? 'B' : 'A';
+    ERR_clear_error();
     EXPECT_NE(verify_token(flipped).find("invalid signature"),
               std::string::npos);
+    EXPECT_EQ(ERR_peek_error(), 0ul);
 
     // Truncated signature.
     EXPECT_NE(verify_token(good.substr(0, good.size() - 4)), "");

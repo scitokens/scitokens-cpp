@@ -3,6 +3,7 @@
 #include <atomic>
 
 #include <openssl/bio.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 
@@ -31,6 +32,17 @@ const size_t g_num_param_sets = sizeof(g_param_sets) / sizeof(g_param_sets[0]);
 // Per-algorithm cache of the runtime support check:
 // 0 = not checked yet, 1 = supported, 2 = not supported.
 std::atomic<int> g_supported_cache[g_num_param_sets];
+
+// Errors raised by OpenSSL inside this module are reported through our own
+// exceptions and error codes.  Remove them from the thread's OpenSSL error
+// queue so they cannot confuse the host application's own OpenSSL calls
+// (e.g. SSL_get_error in XRootD).
+struct ErrorQueueMark {
+    ErrorQueueMark() { ERR_set_mark(); }
+    ~ErrorQueueMark() { ERR_pop_to_mark(); }
+    ErrorQueueMark(const ErrorQueueMark &) = delete;
+    ErrorQueueMark &operator=(const ErrorQueueMark &) = delete;
+};
 
 using PKeyPtr = std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)>;
 using BioPtr = std::unique_ptr<BIO, decltype(&BIO_free_all)>;
@@ -85,6 +97,7 @@ bool mldsa_supported(const std::string &alg) {
     if (state == 0) {
         // Benign race: concurrent first callers may each run the check, but
         // they all compute and store the same answer.
+        ErrorQueueMark mark;
         EVP_SIGNATURE *sig =
             EVP_SIGNATURE_fetch(nullptr, params->name, nullptr);
         state = sig ? 1 : 2;
@@ -113,6 +126,7 @@ std::string pem_from_public_bytes(const std::string &alg,
     if (raw_pub.size() != params->public_key_len) {
         throw UnsupportedKeyException("Invalid " + alg + " public key length");
     }
+    ErrorQueueMark mark;
 
     std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
         EVP_PKEY_CTX_new_from_name(nullptr, params->name, nullptr),
@@ -176,6 +190,7 @@ bool check_signing_key(const std::string &alg, const std::string &public_pem,
         return false;
     }
 #ifdef SCITOKENS_HAVE_MLDSA
+    ErrorQueueMark mark;
     PKeyPtr priv = load_private_key(private_pem);
     if (!priv) {
         err = "Unable to parse the " + alg + " private key";
@@ -216,6 +231,7 @@ algorithm::algorithm(const std::string &public_pem,
     if (!m_params || !mldsa_supported(name)) {
         throw UnsupportedKeyException(unsupported_message(name));
     }
+    ErrorQueueMark mark;
     PKeyPtr pkey = private_pem.empty() ? load_public_key(public_pem)
                                        : load_private_key(private_pem);
     if (!pkey) {
@@ -232,6 +248,7 @@ algorithm::algorithm(const std::string &public_pem,
 std::string algorithm::sign(const std::string &data,
                             std::error_code &ec) const {
     ec.clear();
+    ErrorQueueMark mark;
     MdCtxPtr ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!ctx) {
         ec = jwt::error::signature_generation_error::create_context_failed;
@@ -272,6 +289,7 @@ void algorithm::verify(const std::string &data, const std::string &signature,
         ec = jwt::error::signature_verification_error::invalid_signature;
         return;
     }
+    ErrorQueueMark mark;
     MdCtxPtr ctx(EVP_MD_CTX_new(), EVP_MD_CTX_free);
     if (!ctx) {
         ec = jwt::error::signature_verification_error::create_context_failed;
