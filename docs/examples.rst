@@ -102,6 +102,55 @@ This example demonstrates how to create a key pair and sign a token:
         return 0;
     }
 
+Signing with ML-DSA (Post-Quantum)
+----------------------------------
+
+With OpenSSL 3.5 or later, tokens can be signed with ML-DSA (RFC 9964).  Create
+a key pair with ``scitokens-generate-jwks --alg ML-DSA-44``, publish the
+resulting ``jwks.json`` (an ``"AKP"`` key) at the issuer, and pass the
+algorithm name to ``scitoken_key_create``:
+
+.. code-block:: c
+
+    #include <scitokens.h>
+    #include <stdio.h>
+    #include <stdlib.h>
+
+    /* public_pem and private_pem hold the contents of public.pem and
+     * private.pem written by scitokens-generate-jwks --alg ML-DSA-44. */
+    int sign_mldsa(const char *public_pem, const char *private_pem) {
+        char *err_msg = NULL;
+        SciTokenKey key = scitoken_key_create("my-mldsa-key", "ML-DSA-44",
+                                              public_pem, private_pem,
+                                              &err_msg);
+        if (key == NULL) {
+            /* For example: "Algorithm ML-DSA-44 is not supported by this
+             * build: it requires OpenSSL 3.5 or later with ML-DSA support" */
+            fprintf(stderr, "Failed to create key: %s\n", err_msg);
+            free(err_msg);
+            return 1;
+        }
+
+        SciToken token = scitoken_create(key);
+        scitoken_set_claim_string(token, "iss", "https://issuer.example.com",
+                                  &err_msg);
+        scitoken_set_claim_string(token, "scope", "read:/data", &err_msg);
+        scitoken_set_lifetime(token, 600);
+
+        char *value = NULL;
+        if (scitoken_serialize(token, &value, &err_msg) == 0) {
+            printf("%s\n", value); /* about 3.5 KB for ML-DSA-44 */
+            free(value);
+        }
+        scitoken_destroy(token);
+        scitoken_key_destroy(key);
+        return 0;
+    }
+
+Validation needs no code changes: when the issuer's JWKS publishes the
+``"AKP"`` key, ``scitoken_deserialize`` and the Enforcer accept ML-DSA tokens
+on builds with ML-DSA support.
+
 Token Validation with Enforcer
 ------------------------------
 

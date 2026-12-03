@@ -45,7 +45,8 @@ token error. The token must be provided via standard input (stdin).
 Generating Keys for Testing
 ----------------------------
 
-For testing and development purposes, you can generate EC (ES256) key pairs using the `scitokens-generate-jwks` tool:
+For testing and development purposes, you can generate key pairs using the `scitokens-generate-jwks` tool.
+By default it generates an EC (ES256) key:
 
 ```
 ./scitokens-generate-jwks --kid my-key-id --jwks jwks.json --private private.pem --public public.pem
@@ -54,7 +55,12 @@ For testing and development purposes, you can generate EC (ES256) key pairs usin
 This generates:
 - `jwks.json`: A JWKS (JSON Web Key Set) file containing the public key
 - `public.pem`: The public key in PEM format
-- `private.pem`: The private key in PEM format
+- `private.pem`: The private key in PEM format (created with mode 0600)
+
+Use `--alg ML-DSA-44`, `--alg ML-DSA-65` or `--alg ML-DSA-87` to generate a post-quantum ML-DSA key instead
+(see [Post-quantum signatures (ML-DSA)](#post-quantum-signatures-ml-dsa) below).  For ML-DSA, `jwks.json` holds an
+RFC 9964 `"kty": "AKP"` key with no private part, and `private.pem` is a seed-only PKCS#8 key (RFC 9881), the form the
+Python `cryptography` package (and therefore the Python SciTokens library) can load.
 
 You can then create and verify tokens using these keys:
 
@@ -65,6 +71,31 @@ You can then create and verify tokens using these keys:
 # Verify the token
 echo "<token>" | ./scitokens-verify --cred public.pem --issuer https://my-issuer.example.com --keyid my-key-id
 ```
+
+`scitokens-create` signs with ES256 by default; pass `--alg` (for example `--alg ML-DSA-44`) to match the key.
+
+Post-quantum signatures (ML-DSA)
+--------------------------------
+
+scitokens-cpp can sign and verify tokens with ML-DSA (FIPS 204), as specified for JOSE by
+[RFC 9964](https://www.rfc-editor.org/rfc/rfc9964.html).  The JWS algorithms are `ML-DSA-44`, `ML-DSA-65` and
+`ML-DSA-87`, and issuers publish their public keys in the JWKS as `"kty": "AKP"` keys, which must include `"alg"`.
+
+- **OpenSSL 3.5 or later is required** at build time and at run time.  This includes EL 9.7 and later, EL 10,
+  Debian 13 and recent Fedora.  It is not available on EL8 (OpenSSL 1.1.1) or Ubuntu 22.04/24.04 (OpenSSL 3.0).  On
+  those platforms the library still builds and ES256/RS256 work as before; ML-DSA keys and tokens are rejected with an
+  error saying OpenSSL 3.5 or later is needed.  A JWKS that mixes ES256 and ML-DSA keys keeps working for ES256 tokens
+  everywhere.
+- **Relying services should upgrade first.**  Services that validate tokens (XRootD, HTCondor, ...) need a build with
+  ML-DSA support before an issuer switches to ML-DSA keys.
+- **EL9 crypto policies.**  Red Hat documents that RHEL 9 needs the post-quantum crypto-policy subpolicy
+  (`update-crypto-policies --set DEFAULT:PQ`) to use post-quantum algorithms.  In our tests on AlmaLinux 9.9 with
+  OpenSSL 3.5 and the `DEFAULT` policy, ML-DSA signing and verification in scitokens-cpp worked without it; check
+  your site's policy if ML-DSA is reported as unsupported.
+- **Token size.**  ML-DSA signatures are much larger than ES256 signatures (2420, 3309 and 4627 bytes before base64url
+  encoding).  A small token is about 3.5 KB with ML-DSA-44, 4.7 KB with ML-DSA-65 and 6.5 KB with ML-DSA-87, compared
+  with a few hundred bytes for ES256; tokens with more claims are larger.  Many HTTP servers limit headers to 8 KB,
+  so **ML-DSA-44 is recommended for bearer tokens.**
 
 Instructions for Generating a Release
 -------------------------------------
