@@ -26,9 +26,6 @@
 #include <openssl/param_build.h>
 #endif
 
-// Only for the SCITOKENS_HAVE_MLDSA compile-time guard.
-#include "scitokens_mldsa.h"
-
 #define EC_NAME NID_X9_62_prime256v1
 
 namespace {
