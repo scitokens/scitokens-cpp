@@ -3,7 +3,8 @@
  * RFC 9964 ("ML-DSA for JOSE and COSE").
  *
  * ML-DSA requires OpenSSL 3.5 or later.  Support is detected both at compile
- * time (SCITOKENS_HAVE_MLDSA) and at run time (mldsa_supported()), since a
+ * time (SCITOKENS_HAVE_MLDSA, set by CMake when the OpenSSL headers provide
+ * the ML-DSA API) and at run time (mldsa_supported()), since a
  * binary built against OpenSSL 3.5 headers may be run against an older 3.x
  * libcrypto that shares the same soname.
  *
@@ -12,16 +13,10 @@
 
 #pragma once
 
-#include <openssl/opensslv.h>
-
 #include <cstddef>
 #include <memory>
 #include <string>
 #include <system_error>
-
-#if !defined(LIBRESSL_VERSION_NUMBER) && OPENSSL_VERSION_NUMBER >= 0x30500000L
-#define SCITOKENS_HAVE_MLDSA 1
-#endif
 
 #ifdef SCITOKENS_HAVE_MLDSA
 #include <openssl/evp.h>
