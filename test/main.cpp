@@ -1,10 +1,10 @@
 #include "../src/scitokens.h"
 #include "../src/scitokens_mldsa.h"
-#include "mldsa_rfc9964_vectors.h"
 #include "test_utils.h"
 
 #include <algorithm>
 #include <chrono>
+#include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <dirent.h>
@@ -2374,20 +2374,52 @@ TEST(MldsaTest, RoundTrip44) { mldsa_round_trip("ML-DSA-44"); }
 TEST(MldsaTest, RoundTrip65) { mldsa_round_trip("ML-DSA-65"); }
 TEST(MldsaTest, RoundTrip87) { mldsa_round_trip("ML-DSA-87"); }
 
+namespace {
+
+// The JOSE example keys in RFC 9964 Appendix A.1.  Each uses the all-zero
+// 32-byte seed as its private key, and each "kid" is the RFC 7638 JWK
+// thumbprint of the public key, so the kid alone pins the published key.
+const struct {
+    const char *alg;
+    const char *kid;
+} kRfc9964Examples[] = {
+    {"ML-DSA-44", "T4xl70S7MT6Zeq6r9V9fPJGVn76wfnXJ21-gyo0Gu6o"},
+    {"ML-DSA-65", "Suiu29qbfuaBaR4Ats-c6XQBePB_OpAxAwcTR_0KXVM"},
+    {"ML-DSA-87", "tRn1JNIkgMsABVQBlXeDHxAIcclh-2IX0UdDEzPt5XU"},
+};
+
+// RFC 7638 thumbprint of an AKP public key: base64url(SHA-256) of its
+// required members, "alg", "kty" and "pub", in that order with no spaces.
+std::string akp_thumbprint(const std::string &alg, const std::string &pub_b64) {
+    const std::string members =
+        "{\"alg\":\"" + alg + "\",\"kty\":\"AKP\",\"pub\":\"" + pub_b64 + "\"}";
+    unsigned char md[EVP_MAX_MD_SIZE];
+    unsigned int md_len = 0;
+    if (EVP_Digest(members.data(), members.size(), md, &md_len, EVP_sha256(),
+                   nullptr) != 1) {
+        throw std::runtime_error("SHA-256 failed");
+    }
+    return b64url_encode(
+        std::string(reinterpret_cast<const char *>(md), md_len));
+}
+
+} // namespace
+
 TEST(MldsaTest, Rfc9964ExampleKeys) {
-    // Sign with the RFC 9964 Appendix A all-zero seed and verify against the
-    // RFC's published public key.
-    for (const auto &vec : scitokens_test::rfc9964_vectors) {
-        const std::string alg = vec.alg;
+    // Derive the public key from the RFC's all-zero seed, check it is the
+    // RFC's published key (via its thumbprint kid), then sign with the
+    // seed-only private key alone and verify against that key.
+    for (const auto &example : kRfc9964Examples) {
+        const std::string alg = example.alg;
         MLDSA_REQUIRE_SUPPORT(alg);
         const std::string issuer = mldsa_issuer("rfc9964-" + alg);
         MldsaTestKey key =
             key_from_private_pem(alg, seed_only_pem(alg, std::string(32, 0)));
-        EXPECT_EQ(key.pub_b64, vec.pub) << alg;
+        EXPECT_EQ(akp_thumbprint(alg, key.pub_b64), example.kid) << alg;
 
-        set_jwks(issuer, jwks_of({akp_jwk(vec.kid, alg, vec.pub)}));
-        // Seed-only private key, no public PEM.
-        std::string token = sign_token(vec.kid, alg, "", key.priv_pem, issuer);
+        set_jwks(issuer, jwks_of({akp_jwk(example.kid, alg, key.pub_b64)}));
+        std::string token =
+            sign_token(example.kid, alg, "", key.priv_pem, issuer);
         EXPECT_EQ(verify_token(token), "") << alg;
     }
 }
@@ -2875,6 +2907,119 @@ TEST(GenerateJwksTest, PrivateKeyFileIsProtected) {
         EXPECT_EQ(name.find(".pem."), std::string::npos) << name;
     }
 }
+
+#ifdef SCITOKENS_HAVE_MLDSA
+
+namespace {
+
+// The openssl command for the CLI interop test: $SCITOKENS_TEST_OPENSSL if
+// set (e.g. when the openssl on PATH is LibreSSL), otherwise "openssl".
+std::string openssl_cli() {
+    const char *env = getenv("SCITOKENS_TEST_OPENSSL");
+    return env && *env ? env : "openssl";
+}
+
+// Run a shell command; returns its exit status and captures its output.
+int run_capture(const std::string &cmd, std::string &out) {
+    out.clear();
+    FILE *pipe = popen(cmd.c_str(), "r");
+    if (!pipe) {
+        return -1;
+    }
+    char buf[256];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof(buf), pipe)) > 0) {
+        out.append(buf, n);
+    }
+    return pclose(pipe);
+}
+
+bool openssl_cli_supports(const std::string &alg) {
+    std::string out;
+    return run_capture("'" + openssl_cli() +
+                           "' list -signature-algorithms 2>/dev/null",
+                       out) == 0 &&
+           out.find(alg) != std::string::npos;
+}
+
+// Raw public key (base64url) from a PEM SubjectPublicKeyInfo.
+std::string pub_b64_from_public_pem(const std::string &alg,
+                                    const std::string &pub_pem) {
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> bio(
+        BIO_new_mem_buf(pub_pem.data(), static_cast<int>(pub_pem.size())),
+        BIO_free_all);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey(
+        PEM_read_bio_PUBKEY(bio.get(), nullptr, nullptr, nullptr),
+        EVP_PKEY_free);
+    if (!pkey || !EVP_PKEY_is_a(pkey.get(), alg.c_str())) {
+        throw std::runtime_error("not an " + alg + " public key");
+    }
+    std::string raw(mldsa_sizes(alg).pub_len, '\0');
+    size_t raw_len = 0;
+    if (EVP_PKEY_get_octet_string_param(
+            pkey.get(), OSSL_PKEY_PARAM_PUB_KEY,
+            reinterpret_cast<unsigned char *>(&raw[0]), raw.size(),
+            &raw_len) != 1 ||
+        raw_len != raw.size()) {
+        throw std::runtime_error("failed to read " + alg + " public key");
+    }
+    return b64url_encode(raw);
+}
+
+} // namespace
+
+TEST(MldsaTest, OpensslCliKeys) {
+    // Keys made with the openssl command line, in each private key encoding
+    // it can write, must sign tokens that verify against the key's JWK.
+    const char *const formats[] = {"default", "seed-only", "priv-only",
+                                   "seed-priv"};
+    const std::string cli = openssl_cli();
+    for (const char *alg_name : kMldsaAlgs) {
+        const std::string alg = alg_name;
+        MLDSA_REQUIRE_SUPPORT(alg);
+        if (!openssl_cli_supports(alg)) {
+            if (mldsa_required()) {
+                FAIL() << "'" << cli << "' cannot generate " << alg
+                       << " keys, but SCITOKENS_REQUIRE_MLDSA is set (set "
+                       << "SCITOKENS_TEST_OPENSSL to an OpenSSL 3.5+ binary)";
+            }
+            std::cout << "[     NOTE ] '" << cli << "' cannot generate " << alg
+                      << " keys; skipping" << std::endl;
+            return;
+        }
+        for (const std::string format : formats) {
+            SCOPED_TRACE(alg + " " + format);
+            SecureTempDir dir("mldsa_cli_");
+            ASSERT_TRUE(dir.valid());
+            const std::string priv = dir.path() + "/private.pem";
+            const std::string pub = dir.path() + "/public.pem";
+            std::string cmd = "'" + cli + "' genpkey -algorithm " + alg;
+            if (format != "default") {
+                cmd += " -provparam ml-dsa.output_formats=" + format;
+            }
+            cmd += " -out '" + priv + "' 2>&1 && '" + cli + "' pkey -in '" +
+                   priv + "' -pubout -out '" + pub + "' 2>&1";
+            std::string out;
+            ASSERT_EQ(run_capture(cmd, out), 0) << out;
+
+            const std::string priv_pem = slurp_file(priv);
+            const std::string pub_pem = slurp_file(pub);
+            const std::string issuer =
+                mldsa_issuer("cli-" + alg + "-" + format);
+            set_jwks(issuer,
+                     jwks_of({akp_jwk("cli", alg,
+                                      pub_b64_from_public_pem(alg, pub_pem))}));
+            // With the matching public key PEM, and with the private key alone.
+            EXPECT_EQ(
+                verify_token(sign_token("cli", alg, pub_pem, priv_pem, issuer)),
+                "");
+            EXPECT_EQ(
+                verify_token(sign_token("cli", alg, "", priv_pem, issuer)), "");
+        }
+    }
+}
+
+#endif // SCITOKENS_HAVE_MLDSA
 
 int main(int argc, char **argv) {
     ::testing::InitGoogleTest(&argc, argv);
