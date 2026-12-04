@@ -778,9 +778,15 @@ class Validator {
         ClaimValidatorMap;
 
   public:
-    Validator() : m_now(std::chrono::system_clock::now()) {}
+    Validator() {}
 
-    void set_now(std::chrono::system_clock::time_point now) { m_now = now; }
+    // Pin the time used to check exp/nbf/iat. Without this, every
+    // verification uses the current time, so a long-lived Validator (or
+    // Enforcer) neither accepts expired tokens nor rejects new ones.
+    void set_now(std::chrono::system_clock::time_point now) {
+        m_now = now;
+        m_now_set = true;
+    }
 
     // Maximum timeout for select() in microseconds for periodic checks
     static constexpr long MAX_SELECT_TIMEOUT_US = 50000; // 50ms
@@ -1066,8 +1072,10 @@ class Validator {
         SciTokenKey key(status->m_kid, status->m_algorithm,
                         status->m_public_pem, "");
 
+        const std::chrono::system_clock::time_point now =
+            m_now_set ? m_now : std::chrono::system_clock::now();
         auto verifier =
-            jwt::verify<FixedClock, jwt::traits::kazuho_picojson>({m_now})
+            jwt::verify<FixedClock, jwt::traits::kazuho_picojson>({now})
                 .allow_algorithm(key);
 
         const jwt::decoded_jwt<jwt::traits::kazuho_picojson> jwt(
@@ -1439,7 +1447,9 @@ class Validator {
     ClaimStringValidatorMap m_validators;
     ClaimValidatorMap m_claim_validators;
 
+    // Only used once set_now() has been called; otherwise the current time.
     std::chrono::system_clock::time_point m_now;
+    bool m_now_set{false};
 
     std::vector<std::string> m_critical_claims;
     std::vector<std::string> m_allowed_issuers;
