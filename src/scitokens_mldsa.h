@@ -52,8 +52,9 @@ inline bool is_mldsa_alg(const std::string &alg) {
 
 /**
  * True if this build and the libcrypto it is running against both support
- * the given ML-DSA algorithm.  Always false when compiled without
- * SCITOKENS_HAVE_MLDSA.  Results are cached per algorithm; thread-safe.
+ * the given ML-DSA algorithm, in the calling thread's current OpenSSL
+ * library context.  Always false when compiled without SCITOKENS_HAVE_MLDSA.
+ * Not cached; thread-safe.
  */
 bool mldsa_supported(const std::string &alg);
 

@@ -559,21 +559,19 @@ std::string mldsa_pem_from_jwk(const picojson::value::object &key_obj,
         throw JsonException("AKP key is missing the \"pub\" value");
     }
     std::string pub_b64 = iter->second.get<std::string>();
-    // Require canonical base64url: unpadded, or (as the EC path tolerates)
-    // with exactly the standard padding.  Anything else, including extra
-    // padding, is rejected.
-    std::string pub_unpadded =
-        pub_b64.substr(0, pub_b64.find_last_not_of('=') + 1);
+    // RFC 9964 JWK members use base64url without padding (RFC 7515,
+    // Section 2).  Accept only the canonical encoding: no padding, no
+    // non-alphabet characters and no non-zero trailing bits.
+    if (pub_b64.find('=') != std::string::npos) {
+        throw JsonException("AKP key \"pub\" value is not valid base64url");
+    }
     std::string raw_pub;
     try {
-        raw_pub = b64url_decode_nopadding(pub_unpadded);
+        raw_pub = b64url_decode_nopadding(pub_b64);
     } catch (const std::exception &) {
         throw JsonException("AKP key \"pub\" value is not valid base64url");
     }
-    std::string canonical = b64url_encode_nopadding(raw_pub);
-    std::string canonical_padded =
-        canonical + std::string((4 - canonical.size() % 4) % 4, '=');
-    if (pub_b64 != canonical && pub_b64 != canonical_padded) {
+    if (b64url_encode_nopadding(raw_pub) != pub_b64) {
         throw JsonException("AKP key \"pub\" value is not valid base64url");
     }
     if (raw_pub.size() != params->public_key_len) {

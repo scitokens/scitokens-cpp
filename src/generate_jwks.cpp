@@ -1,5 +1,6 @@
 #include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -10,6 +11,7 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include <openssl/bn.h>
 #include <openssl/ec.h>
@@ -300,37 +302,45 @@ std::string json_escape(const std::string &in) {
     return out;
 }
 
-// Write the private key PEM so that only its owner can read it, even when
-// the file already exists with wider permissions.  O_NOFOLLOW refuses a
-// symlink, and the permissions are fixed and the data written through the
-// descriptor that was opened and checked, so the path cannot be swapped
-// between those steps.
+// Write the private key PEM so that only its owner can read it.  The key is
+// written to a new 0600 temporary file in the same directory (created with
+// O_EXCL by mkstemp) through its own descriptor, flushed, and then renamed
+// over the destination.  rename() replaces the directory entry atomically
+// and never follows a symlink or writes into a hard-linked file, so an
+// existing file with wider permissions, or a link planted at the path, is
+// never written to, and a failure never leaves a partial key behind.  A
+// destination that exists but is not a regular file is refused.
 bool write_private_pem_secure(const std::string &pem) {
-    const char *path = g_private_file.c_str();
-    int flags = O_WRONLY | O_CREAT | O_NOFOLLOW;
-#ifdef O_CLOEXEC
-    flags |= O_CLOEXEC;
-#endif
-    int fd = open(path, flags, S_IRUSR | S_IWUSR);
-    if (fd < 0) {
-        fprintf(stderr, "Failed to open %s for writing: %s\n", path,
-                strerror(errno));
+    const std::string &path = g_private_file;
+    struct stat st;
+    if (lstat(path.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
+        fprintf(stderr,
+                "Refusing to write private key: %s is not a regular file\n",
+                path.c_str());
         return false;
     }
 
-    struct stat st;
-    if (fstat(fd, &st) != 0 || !S_ISREG(st.st_mode)) {
-        fprintf(stderr,
-                "Refusing to write private key: %s is not a regular file\n",
-                path);
-        close(fd);
+    std::string tmpl = path + ".XXXXXX";
+    std::vector<char> tmp_path(tmpl.begin(), tmpl.end());
+    tmp_path.push_back('\0');
+    int fd = mkstemp(tmp_path.data());
+    if (fd < 0) {
+        fprintf(stderr, "Failed to create a temporary file for %s: %s\n",
+                path.c_str(), strerror(errno));
         return false;
     }
-    // Restrict permissions before truncating and writing the new key.
-    if (fchmod(fd, S_IRUSR | S_IWUSR) != 0 || ftruncate(fd, 0) != 0) {
-        fprintf(stderr, "Failed to secure %s: %s\n", path, strerror(errno));
-        close(fd);
+    auto fail = [&](const char *what) -> bool {
+        fprintf(stderr, "Failed to %s private key %s: %s\n", what, path.c_str(),
+                strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+        }
+        unlink(tmp_path.data());
         return false;
+    };
+
+    if (fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+        return fail("secure");
     }
     size_t written = 0;
     while (written < pem.size()) {
@@ -339,16 +349,20 @@ bool write_private_pem_secure(const std::string &pem) {
             if (errno == EINTR) {
                 continue;
             }
-            fprintf(stderr, "Failed to write private key: %s\n",
-                    strerror(errno));
-            close(fd);
-            return false;
+            return fail("write");
         }
         written += static_cast<size_t>(n);
     }
-    if (close(fd) != 0) {
-        fprintf(stderr, "Failed to write private key: %s\n", strerror(errno));
-        return false;
+    if (fsync(fd) != 0) {
+        return fail("write");
+    }
+    int rc = close(fd);
+    fd = -1;
+    if (rc != 0) {
+        return fail("write");
+    }
+    if (rename(tmp_path.data(), path.c_str()) != 0) {
+        return fail("replace");
     }
     return true;
 }

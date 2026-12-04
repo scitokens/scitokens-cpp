@@ -7,6 +7,7 @@
 #include <chrono>
 #include <cstdlib>
 #include <cstring>
+#include <dirent.h>
 #include <fstream>
 #include <gtest/gtest.h>
 #include <iostream>
@@ -17,6 +18,7 @@
 #include <openssl/pem.h>
 #ifdef SCITOKENS_HAVE_MLDSA
 #include <openssl/core_names.h>
+#include <openssl/provider.h>
 #endif
 #ifndef PICOJSON_USE_INT64
 #define PICOJSON_USE_INT64
@@ -2494,6 +2496,46 @@ TEST(MldsaTest, DeserializeAsync) {
     scitoken_destroy(scitoken);
 }
 
+TEST(MldsaTest, SupportFollowsActiveLibraryContext) {
+    // Support is checked in the calling thread's current OpenSSL library
+    // context on every call, not cached for the process: a context without
+    // ML-DSA reports it as unsupported, and restoring the default context
+    // makes it usable again in the same process.
+    const std::string alg = "ML-DSA-44";
+    MLDSA_REQUIRE_SUPPORT(alg);
+    MldsaTestKey key = generate_mldsa_key(alg);
+
+    // A library context with only the "null" provider has no algorithms.
+    std::unique_ptr<OSSL_LIB_CTX, decltype(&OSSL_LIB_CTX_free)> empty(
+        OSSL_LIB_CTX_new(), OSSL_LIB_CTX_free);
+    ASSERT_TRUE(empty != nullptr);
+    OSSL_PROVIDER *null_prov = OSSL_PROVIDER_load(empty.get(), "null");
+    ASSERT_TRUE(null_prov != nullptr);
+
+    for (int round = 0; round < 2; round++) {
+        OSSL_LIB_CTX *previous = OSSL_LIB_CTX_set0_default(empty.get());
+        ASSERT_TRUE(previous != nullptr);
+        char *err_msg = nullptr;
+        void *k = scitoken_key_create("k", alg.c_str(), key.pub_pem.c_str(),
+                                      key.priv_pem.c_str(), &err_msg);
+        OSSL_LIB_CTX_set0_default(previous);
+        EXPECT_EQ(k, nullptr);
+        ASSERT_NE(err_msg, nullptr);
+        EXPECT_NE(std::string(err_msg).find("OpenSSL 3.5"), std::string::npos)
+            << err_msg;
+        free(err_msg);
+        scitoken_key_destroy(k);
+
+        err_msg = nullptr;
+        k = scitoken_key_create("k", alg.c_str(), key.pub_pem.c_str(),
+                                key.priv_pem.c_str(), &err_msg);
+        EXPECT_NE(k, nullptr) << (err_msg ? err_msg : "");
+        free(err_msg);
+        scitoken_key_destroy(k);
+    }
+    OSSL_PROVIDER_unload(null_prov);
+}
+
 #endif // SCITOKENS_HAVE_MLDSA
 
 TEST(MldsaTest, HeaderEs256KidPointsAtAkpKey) {
@@ -2546,6 +2588,8 @@ TEST(MldsaTest, MalformedJwks) {
          "ML-DSA-44", "wrong length"},
         {"not-base64url", akp_jwk("bad", "ML-DSA-44", "+/" + pub44.substr(2)),
          "ML-DSA-44", "not valid base64url"},
+        {"standard-padding", akp_jwk("bad", "ML-DSA-44", pub44 + "=="),
+         "ML-DSA-44", "not valid base64url"},
         {"excess-padding", akp_jwk("bad", "ML-DSA-44", pub44 + "===="),
          "ML-DSA-44", "not valid base64url"},
         {"missing-pub",
@@ -2566,20 +2610,6 @@ TEST(MldsaTest, MalformedJwks) {
         EXPECT_NE(err.find(c.expected_error), std::string::npos)
             << c.name << ": got \"" << err << "\"";
     }
-}
-
-TEST(MldsaTest, CanonicalPaddingAccepted) {
-    // "pub" with exactly the standard base64url padding is tolerated (as for
-    // EC keys); the JWK must get past the encoding checks.
-    std::string pub44 = b64url_encode(filler_bytes(1312));
-    ASSERT_EQ(pub44.size() % 4, 2u);
-    const std::string issuer = mldsa_issuer("canonical-padding");
-    set_jwks(issuer, jwks_of({akp_jwk("pad", "ML-DSA-44", pub44 + "==")}));
-    std::string err =
-        verify_token(fake_token("ML-DSA-44", "pad", issuer, 2420));
-    EXPECT_NE(err, "");
-    EXPECT_EQ(err.find("base64url"), std::string::npos) << err;
-    EXPECT_EQ(err.find("wrong length"), std::string::npos) << err;
 }
 
 TEST(MldsaTest, KeyCreateEcKeyWithMldsaName) {
@@ -2714,58 +2744,136 @@ TEST(MldsaTest, GenerateJwksTool) {
     }
 }
 
-TEST(GenerateJwksTest, KidEscapingAndPrivateKeyPermissions) {
-    scitokens_test::SecureTempDir dir("generate_jwks_security_");
+namespace {
+
+std::string slurp_file(const std::string &path) {
+    std::ifstream ifs(path);
+    return std::string((std::istreambuf_iterator<char>(ifs)),
+                       std::istreambuf_iterator<char>());
+}
+
+// True if the private key PEM loads and matches the public key PEM.
+bool private_matches_public(const std::string &priv_pem,
+                            const std::string &pub_pem) {
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> priv_bio(
+        BIO_new_mem_buf(priv_pem.data(), static_cast<int>(priv_pem.size())),
+        BIO_free_all);
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> pub_bio(
+        BIO_new_mem_buf(pub_pem.data(), static_cast<int>(pub_pem.size())),
+        BIO_free_all);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> priv(
+        PEM_read_bio_PrivateKey(priv_bio.get(), nullptr, nullptr, nullptr),
+        EVP_PKEY_free);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pub(
+        PEM_read_bio_PUBKEY(pub_bio.get(), nullptr, nullptr, nullptr),
+        EVP_PKEY_free);
+    if (!priv || !pub) {
+        return false;
+    }
+#if OPENSSL_VERSION_NUMBER >= 0x30000000L
+    return EVP_PKEY_eq(priv.get(), pub.get()) == 1;
+#else
+    return EVP_PKEY_cmp(priv.get(), pub.get()) == 1;
+#endif
+}
+
+// Run scitokens-generate-jwks (ES256) with the given outputs; returns the
+// exit status from system().
+int run_generate_jwks(const std::string &kid_arg, const std::string &jwks,
+                      const std::string &priv, const std::string &pub) {
+    const std::string cmd = "'" + std::string(SCITOKENS_GENERATE_JWKS_PATH) +
+                            "' --kid " + kid_arg + " --jwks '" + jwks +
+                            "' --private '" + priv + "' --public '" + pub +
+                            "' > /dev/null 2>&1";
+    return system(cmd.c_str());
+}
+
+mode_t file_mode(const std::string &path) {
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0) {
+        return 0;
+    }
+    return st.st_mode & 0777;
+}
+
+} // namespace
+
+TEST(GenerateJwksTest, KidIsJsonEscaped) {
+    scitokens_test::SecureTempDir dir("generate_jwks_kid_");
     ASSERT_TRUE(dir.valid());
-    const std::string tool = SCITOKENS_GENERATE_JWKS_PATH;
+    const std::string jwks = dir.path() + "/jwks.json";
+    // A key ID with a quote and a backslash must stay valid JSON and
+    // round-trip exactly.
+    ASSERT_EQ(run_generate_jwks("'a\"b\\c'", jwks, dir.path() + "/priv.pem",
+                                dir.path() + "/pub.pem"),
+              0);
+    picojson::value json;
+    std::string contents = slurp_file(jwks);
+    ASSERT_EQ(picojson::parse(json, contents), "") << contents;
+    EXPECT_EQ(json.get("keys").get(0).get("kid").to_str(), "a\"b\\c");
+}
+
+TEST(GenerateJwksTest, PrivateKeyFileIsProtected) {
+    scitokens_test::SecureTempDir dir("generate_jwks_priv_");
+    ASSERT_TRUE(dir.valid());
     const std::string jwks = dir.path() + "/jwks.json";
     const std::string pub = dir.path() + "/public.pem";
     const std::string priv = dir.path() + "/private.pem";
-    auto slurp = [](const std::string &path) {
-        std::ifstream ifs(path);
-        return std::string((std::istreambuf_iterator<char>(ifs)),
-                           std::istreambuf_iterator<char>());
-    };
 
-    // An existing, world-readable private key file must end up 0600.
+    // Creation: a new 0600 key that matches the public key.
+    ASSERT_EQ(run_generate_jwks("k1", jwks, priv, pub), 0);
+    EXPECT_EQ(file_mode(priv), 0600u);
+    EXPECT_TRUE(private_matches_public(slurp_file(priv), slurp_file(pub)));
+
+    // Replacement of an existing world-readable file: the result is 0600,
+    // holds the new key, and none of the old contents.
     {
         std::ofstream old(priv);
         old << "old contents\n";
     }
     ASSERT_EQ(chmod(priv.c_str(), 0644), 0);
-
-    // A key ID with a quote and a backslash must stay valid JSON.
-    const std::string kid = "a\"b\\c";
-    std::string cmd = "'" + tool + "' --kid 'a\"b\\c' --jwks '" + jwks +
-                      "' --private '" + priv + "' --public '" + pub +
-                      "' > /dev/null 2>&1";
-    ASSERT_EQ(system(cmd.c_str()), 0) << cmd;
-
-    picojson::value json;
-    std::string contents = slurp(jwks);
-    ASSERT_EQ(picojson::parse(json, contents), "") << contents;
-    EXPECT_EQ(json.get("keys").get(0).get("kid").to_str(), kid);
-
-    struct stat st;
-    ASSERT_EQ(stat(priv.c_str(), &st), 0);
-    EXPECT_EQ(st.st_mode & 0777, 0600u);
-    std::string key = slurp(priv);
+    ASSERT_EQ(run_generate_jwks("k2", jwks, priv, pub), 0);
+    EXPECT_EQ(file_mode(priv), 0600u);
+    std::string key = slurp_file(priv);
     EXPECT_EQ(key.find("old contents"), std::string::npos);
-    EXPECT_EQ(key.find("-----BEGIN PRIVATE KEY-----"), 0u);
+    EXPECT_TRUE(private_matches_public(key, slurp_file(pub)));
 
-    // A symlink in place of the private key file is refused, and its target
-    // is left untouched.
+    // A hard link at the path: the linked file is not written to.
+    const std::string victim = dir.path() + "/victim";
+    const std::string linked = dir.path() + "/linked.pem";
+    {
+        std::ofstream v(victim);
+        v << "victim contents\n";
+    }
+    ASSERT_EQ(chmod(victim.c_str(), 0644), 0);
+    ASSERT_EQ(link(victim.c_str(), linked.c_str()), 0);
+    ASSERT_EQ(run_generate_jwks("k3", jwks, linked, pub), 0);
+    EXPECT_EQ(slurp_file(victim), "victim contents\n");
+    EXPECT_EQ(file_mode(victim), 0644u);
+    EXPECT_EQ(file_mode(linked), 0600u);
+    EXPECT_TRUE(private_matches_public(slurp_file(linked), slurp_file(pub)));
+
+    // A symlink at the path is refused and its target left untouched.
     const std::string target = dir.path() + "/target";
-    const std::string link = dir.path() + "/link.pem";
+    const std::string symlinked = dir.path() + "/symlinked.pem";
     {
         std::ofstream t(target);
         t << "target contents\n";
     }
-    ASSERT_EQ(symlink(target.c_str(), link.c_str()), 0);
-    cmd = "'" + tool + "' --kid k --jwks '" + jwks + "' --private '" + link +
-          "' --public '" + pub + "' > /dev/null 2>&1";
-    EXPECT_NE(system(cmd.c_str()), 0);
-    EXPECT_EQ(slurp(target), "target contents\n");
+    ASSERT_EQ(symlink(target.c_str(), symlinked.c_str()), 0);
+    EXPECT_NE(run_generate_jwks("k4", jwks, symlinked, pub), 0);
+    EXPECT_EQ(slurp_file(target), "target contents\n");
+
+    // No temporary files are left behind.
+    struct DirCloser {
+        void operator()(DIR *d) const { closedir(d); }
+    };
+    std::unique_ptr<DIR, DirCloser> d(opendir(dir.path().c_str()));
+    ASSERT_TRUE(d != nullptr);
+    while (struct dirent *ent = readdir(d.get())) {
+        std::string name = ent->d_name;
+        EXPECT_EQ(name.find(".pem."), std::string::npos) << name;
+    }
 }
 
 int main(int argc, char **argv) {

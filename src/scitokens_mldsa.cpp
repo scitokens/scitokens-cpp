@@ -1,7 +1,5 @@
 #include "scitokens_mldsa.h"
 
-#include <atomic>
-
 #include <openssl/bio.h>
 #include <openssl/err.h>
 #include <openssl/evp.h>
@@ -28,10 +26,6 @@ const ParamSet g_param_sets[] = {
 const size_t g_num_param_sets = sizeof(g_param_sets) / sizeof(g_param_sets[0]);
 
 #ifdef SCITOKENS_HAVE_MLDSA
-
-// Per-algorithm cache of the runtime support check:
-// 0 = not checked yet, 1 = supported, 2 = not supported.
-std::atomic<int> g_supported_cache[g_num_param_sets];
 
 // Errors raised by OpenSSL inside this module are reported through our own
 // exceptions and error codes.  Remove them from the thread's OpenSSL error
@@ -92,19 +86,16 @@ bool mldsa_supported(const std::string &alg) {
         return false;
     }
 #ifdef SCITOKENS_HAVE_MLDSA
-    std::atomic<int> &cached = g_supported_cache[params - g_param_sets];
-    int state = cached.load(std::memory_order_acquire);
-    if (state == 0) {
-        // Benign race: concurrent first callers may each run the check, but
-        // they all compute and store the same answer.
-        ErrorQueueMark mark;
-        EVP_SIGNATURE *sig =
-            EVP_SIGNATURE_fetch(nullptr, params->name, nullptr);
-        state = sig ? 1 : 2;
-        EVP_SIGNATURE_free(sig);
-        cached.store(state, std::memory_order_release);
-    }
-    return state == 1;
+    // Check on every call, in the calling thread's current OpenSSL library
+    // context and default properties: the same context the keys are loaded
+    // in.  A process-wide cache could go stale if the host application
+    // switches contexts, loads providers late or enables FIPS mode.  OpenSSL
+    // caches fetched algorithms itself, so this is cheap.
+    ErrorQueueMark mark;
+    EVP_SIGNATURE *sig = EVP_SIGNATURE_fetch(nullptr, params->name, nullptr);
+    bool supported = sig != nullptr;
+    EVP_SIGNATURE_free(sig);
+    return supported;
 #else
     return false;
 #endif

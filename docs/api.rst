@@ -25,10 +25,16 @@ RS256 are unaffected.
 When validating, the issuer's JWKS must publish ML-DSA public keys as RFC 9964
 ``"kty": "AKP"`` keys with an ``"alg"`` value.  A key is rejected if ``"alg"``
 is missing, if it contains a private key (``"priv"``), if ``"pub"`` is not
-base64url of exactly the right length, or if its key type and algorithm do not
+canonical unpadded base64url of exactly the right length, or if its key type and algorithm do not
 match.  The token's ``alg`` header must equal the key's ``alg``.  Only the key
 named by the token's ``kid`` is examined, so ES256 tokens from an issuer that
 also publishes ML-DSA keys verify on every platform.
+
+A token without a ``kid`` is accepted only when the issuer's JWKS contains
+exactly one key.  Before an issuer publishes an ML-DSA key next to an existing
+ES256 key, every still-valid token must carry a ``kid`` that matches its
+signing key, and the new key needs a distinct ``kid``; otherwise ES256 tokens
+without a ``kid`` stop verifying once the second key is published.
 
 ML-DSA signatures are large (2420, 3309 and 4627 bytes for ML-DSA-44, -65 and
 -87 before base64url encoding), so a small token grows from a few hundred
