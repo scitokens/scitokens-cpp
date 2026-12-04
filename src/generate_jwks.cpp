@@ -19,6 +19,7 @@
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/sha.h>
+#include <picojson/picojson.h>
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
 #include <openssl/core_names.h>
@@ -262,46 +263,6 @@ std::string generate_key_id(EVP_PKEY *pkey) {
     return oss.str();
 }
 
-// Escape a string for use inside a JSON string literal.
-std::string json_escape(const std::string &in) {
-    std::string out;
-    out.reserve(in.size());
-    for (unsigned char c : in) {
-        switch (c) {
-        case '"':
-            out += "\\\"";
-            break;
-        case '\\':
-            out += "\\\\";
-            break;
-        case '\b':
-            out += "\\b";
-            break;
-        case '\f':
-            out += "\\f";
-            break;
-        case '\n':
-            out += "\\n";
-            break;
-        case '\r':
-            out += "\\r";
-            break;
-        case '\t':
-            out += "\\t";
-            break;
-        default:
-            if (c < 0x20) {
-                char buf[8];
-                snprintf(buf, sizeof(buf), "\\u%04x", c);
-                out += buf;
-            } else {
-                out += static_cast<char>(c);
-            }
-        }
-    }
-    return out;
-}
-
 // Write the private key PEM so that only its owner can read it.  The key is
 // written to a new 0600 temporary file in the same directory (created with
 // O_EXCL by mkstemp) through its own descriptor, flushed, and then renamed
@@ -506,7 +467,8 @@ int run_mldsa(const MldsaParams &params) {
     jwks_out << "      \"alg\": \"" << params.name << "\",\n";
     jwks_out << "      \"kty\": \"AKP\",\n";
     jwks_out << "      \"use\": \"sig\",\n";
-    jwks_out << "      \"kid\": \"" << json_escape(g_kid) << "\",\n";
+    jwks_out << "      \"kid\": " << picojson::value(g_kid).serialize()
+             << ",\n";
     jwks_out << "      \"pub\": \"" << pub_b64 << "\"\n";
     jwks_out << "    }\n";
     jwks_out << "  ]\n";
@@ -652,7 +614,8 @@ int main(int argc, char *argv[]) {
     jwks_out << "      \"kty\": \"EC\",\n";
     jwks_out << "      \"use\": \"sig\",\n";
     jwks_out << "      \"crv\": \"P-256\",\n";
-    jwks_out << "      \"kid\": \"" << json_escape(g_kid) << "\",\n";
+    jwks_out << "      \"kid\": " << picojson::value(g_kid).serialize()
+             << ",\n";
     jwks_out << "      \"x\": \"" << x_coord << "\",\n";
     jwks_out << "      \"y\": \"" << y_coord << "\"\n";
     jwks_out << "    }\n";

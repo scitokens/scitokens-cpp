@@ -81,7 +81,7 @@ target_link_libraries(scitokens-create SciTokens)
 
 
 add_executable(scitokens-generate-jwks src/generate_jwks.cpp)
-target_include_directories(scitokens-generate-jwks PRIVATE ${OPENSSL_INCLUDE_DIRS} ${LIBCRYPTO_INCLUDE_DIRS})
+target_include_directories(scitokens-generate-jwks PRIVATE ${JWT_CPP_INCLUDES} ${OPENSSL_INCLUDE_DIRS} ${LIBCRYPTO_INCLUDE_DIRS})
 target_link_libraries(scitokens-generate-jwks ${OPENSSL_LIBRARIES} ${LIBCRYPTO_LIBRARIES})
 
 get_directory_property(TARGETS BUILDSYSTEM_TARGETS)

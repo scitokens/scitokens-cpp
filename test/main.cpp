@@ -2802,15 +2802,15 @@ TEST(GenerateJwksTest, KidIsJsonEscaped) {
     scitokens_test::SecureTempDir dir("generate_jwks_kid_");
     ASSERT_TRUE(dir.valid());
     const std::string jwks = dir.path() + "/jwks.json";
-    // A key ID with a quote and a backslash must stay valid JSON and
+    // A key ID with a quote, a backslash and a slash must stay valid JSON and
     // round-trip exactly.
-    ASSERT_EQ(run_generate_jwks("'a\"b\\c'", jwks, dir.path() + "/priv.pem",
+    ASSERT_EQ(run_generate_jwks("'a\"b\\c/d'", jwks, dir.path() + "/priv.pem",
                                 dir.path() + "/pub.pem"),
               0);
     picojson::value json;
     std::string contents = slurp_file(jwks);
     ASSERT_EQ(picojson::parse(json, contents), "") << contents;
-    EXPECT_EQ(json.get("keys").get(0).get("kid").to_str(), "a\"b\\c");
+    EXPECT_EQ(json.get("keys").get(0).get("kid").to_str(), "a\"b\\c/d");
 }
 
 TEST(GenerateJwksTest, PrivateKeyFileIsProtected) {
