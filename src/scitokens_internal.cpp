@@ -540,6 +540,49 @@ std::string b64url_encode_nopadding(const std::string &input) {
     return result.substr(0, pos);
 }
 
+// Build a PEM public key from an RFC 9964 "AKP" JWK.  The JWK's structure is
+// checked before ML-DSA support so that malformed keys are reported the same
+// way on every platform.
+std::string mldsa_pem_from_jwk(const picojson::value::object &key_obj,
+                               const std::string &alg) {
+    const mldsa::ParamSet *params = mldsa::find_param_set(alg);
+    if (!params) {
+        throw UnsupportedKeyException(
+            "Issuer is using an unsupported algorithm");
+    }
+    if (key_obj.find("priv") != key_obj.end()) {
+        throw JsonException(
+            "AKP public key must not contain the private key (\"priv\")");
+    }
+    auto iter = key_obj.find("pub");
+    if (iter == key_obj.end() || !iter->second.is<std::string>()) {
+        throw JsonException("AKP key is missing the \"pub\" value");
+    }
+    std::string pub_b64 = iter->second.get<std::string>();
+    // RFC 9964 JWK members use base64url without padding (RFC 7515,
+    // Section 2).  Accept only the canonical encoding: no padding, no
+    // non-alphabet characters and no non-zero trailing bits.
+    if (pub_b64.find('=') != std::string::npos) {
+        throw JsonException("AKP key \"pub\" value is not valid base64url");
+    }
+    std::string raw_pub;
+    try {
+        raw_pub = b64url_decode_nopadding(pub_b64);
+    } catch (const std::exception &) {
+        throw JsonException("AKP key \"pub\" value is not valid base64url");
+    }
+    if (b64url_encode_nopadding(raw_pub) != pub_b64) {
+        throw JsonException("AKP key \"pub\" value is not valid base64url");
+    }
+    if (raw_pub.size() != params->public_key_len) {
+        throw JsonException("AKP key \"pub\" has the wrong length for " + alg);
+    }
+    if (!mldsa::mldsa_supported(alg)) {
+        throw UnsupportedKeyException(mldsa::unsupported_message(alg));
+    }
+    return mldsa::pem_from_public_bytes(alg, raw_pub);
+}
+
 std::string es256_from_coords(const std::string &x_str,
                               const std::string &y_str) {
     auto x_decode = b64url_decode_nopadding(x_str);
@@ -1287,6 +1330,9 @@ Validator::get_public_key_pem_continue(std::unique_ptr<AsyncStatus> status,
             auto kty = iter2->second.get<std::string>();
             if (kty == "RSA") {
                 alg = "RS256";
+            } else if (kty == "AKP") {
+                // RFC 9964: the parameter set must never be inferred.
+                throw JsonException("AKP keys must include \"alg\" (RFC 9964)");
             } else if (kty == "EC") {
                 auto iter3 = key_obj.find("crv");
                 if (iter3 == key_obj.end() ||
@@ -1306,13 +1352,30 @@ Validator::get_public_key_pem_continue(std::unique_ptr<AsyncStatus> status,
     } else {
         alg = iter->second.get<std::string>();
     }
-    if (alg != "RS256" and alg != "ES256") {
+    const bool is_mldsa = mldsa::is_mldsa_alg(alg);
+    if (alg != "RS256" and alg != "ES256" and !is_mldsa) {
         throw UnsupportedKeyException(
             "Issuer is using an unsupported algorithm");
     }
+    {
+        // An AKP key must be used with an ML-DSA algorithm and vice versa.
+        auto kty_iter = key_obj.find("kty");
+        bool is_akp = kty_iter != key_obj.end() &&
+                      kty_iter->second.is<std::string>() &&
+                      kty_iter->second.get<std::string>() == "AKP";
+        if (is_akp && !is_mldsa) {
+            throw JsonException("AKP key has a non-ML-DSA algorithm: " + alg);
+        }
+        if (is_mldsa && !is_akp) {
+            throw JsonException("Key with algorithm " + alg +
+                                " must have key type \"AKP\"");
+        }
+    }
     std::string pem;
 
-    if (alg == "ES256") {
+    if (is_mldsa) {
+        pem = mldsa_pem_from_jwk(key_obj, alg);
+    } else if (alg == "ES256") {
         iter = key_obj.find("x");
         if (iter == key_obj.end() || (!iter->second.is<std::string>())) {
             throw JsonException("Elliptic curve is missing x-coordinate");

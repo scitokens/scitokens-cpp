@@ -12,6 +12,8 @@
 #include <thread>
 #include <uuid/uuid.h>
 
+#include "scitokens_mldsa.h"
+
 #if defined(__GNUC__)
 #define WARN_UNUSED_RESULT __attribute__((warn_unused_result))
 #else
@@ -533,6 +535,14 @@ class SciTokenKey {
             return jwt::algorithm::rs256(m_public, m_private).sign(data, ec);
         } else if (m_name == "ES256") {
             return jwt::algorithm::es256(m_public, m_private).sign(data, ec);
+        } else if (mldsa::is_mldsa_alg(m_name)) {
+#ifdef SCITOKENS_HAVE_MLDSA
+            if (mldsa::mldsa_supported(m_name)) {
+                return mldsa::algorithm(m_public, m_private, m_name)
+                    .sign(data, ec);
+            }
+#endif
+            throw UnsupportedKeyException(mldsa::unsupported_message(m_name));
         }
         throw UnsupportedKeyException(
             "Provided algorithm name is not supported");
@@ -548,6 +558,15 @@ class SciTokenKey {
         } else if (m_name == "ES256") {
             jwt::algorithm::es256(m_public, m_private)
                 .verify(data, signature, ec);
+        } else if (mldsa::is_mldsa_alg(m_name)) {
+#ifdef SCITOKENS_HAVE_MLDSA
+            if (mldsa::mldsa_supported(m_name)) {
+                mldsa::algorithm(m_public, m_private, m_name)
+                    .verify(data, signature, ec);
+                return;
+            }
+#endif
+            throw UnsupportedKeyException(mldsa::unsupported_message(m_name));
         } else {
             throw UnsupportedKeyException(
                 "Provided algorithm is not supported.");

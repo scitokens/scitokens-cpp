@@ -94,6 +94,36 @@ fi
 echo "Signing keys and JWKS created"
 
 ##########################
+# Optional ML-DSA-44 signing key (needs OpenSSL 3.5 or later)
+##########################
+MLDSA_SIGNING_KEY=""
+MLDSA_SIGNING_PUB=""
+if "$BINARY_DIR/scitokens-generate-jwks" \
+     --alg ML-DSA-44 \
+     --kid "test-key-mldsa44" \
+     --jwks mldsa-jwks.json \
+     --private mldsa-signing-key.pem \
+     --public mldsa-signing-pub.pem >/dev/null 2>&1; then
+  # Publish the ES256 and ML-DSA-44 keys together.
+  python3 - jwks.json mldsa-jwks.json <<'PYEOF'
+import json
+import sys
+
+with open(sys.argv[1]) as f:
+    jwks = json.load(f)
+with open(sys.argv[2]) as f:
+    jwks["keys"].extend(json.load(f)["keys"])
+with open(sys.argv[1], "w") as f:
+    json.dump(jwks, f, indent=2)
+PYEOF
+  MLDSA_SIGNING_KEY=$RUNDIR/mldsa-signing-key.pem
+  MLDSA_SIGNING_PUB=$RUNDIR/mldsa-signing-pub.pem
+  echo "ML-DSA-44 signing key added to the JWKS"
+else
+  echo "ML-DSA-44 is not supported by this build; no ML-DSA key published"
+fi
+
+##########################
 # Start Python web server
 ##########################
 echo "Starting JWKS web server..."
@@ -170,6 +200,8 @@ SERVER_CERT=$RUNDIR/server-cert.pem
 SERVER_KEY=$RUNDIR/server-key.pem
 SIGNING_KEY=$RUNDIR/signing-key.pem
 SIGNING_PUB=$RUNDIR/signing-pub.pem
+MLDSA_SIGNING_KEY=$MLDSA_SIGNING_KEY
+MLDSA_SIGNING_PUB=$MLDSA_SIGNING_PUB
 JWKS_FILE=$RUNDIR/jwks.json
 READY_FILE=$READY_FILE
 PLAIN_HTTP_PORT=$PLAIN_HTTP_PORT

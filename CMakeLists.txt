@@ -45,7 +45,17 @@ pkg_check_modules(SQLITE REQUIRED sqlite3)
 
 endif()
 
-add_library(SciTokens SHARED src/scitokens.cpp src/scitokens_internal.cpp src/scitokens_cache.cpp src/scitokens_monitoring.cpp)
+# ML-DSA (RFC 9964) needs the OpenSSL 3.5+ ML-DSA API.  The library also
+# checks at run time, since the libcrypto it runs against may differ.
+# Re-check on every configure so switching OpenSSL in an existing build
+# directory is picked up.
+include(CheckSymbolExists)
+unset(SCITOKENS_HAVE_MLDSA CACHE)
+set(CMAKE_REQUIRED_INCLUDES ${LIBCRYPTO_INCLUDE_DIRS})
+check_symbol_exists(OSSL_PKEY_PARAM_ML_DSA_SEED "openssl/core_names.h" SCITOKENS_HAVE_MLDSA)
+unset(CMAKE_REQUIRED_INCLUDES)
+
+add_library(SciTokens SHARED src/scitokens.cpp src/scitokens_internal.cpp src/scitokens_cache.cpp src/scitokens_monitoring.cpp src/scitokens_mldsa.cpp)
 target_compile_features(SciTokens PUBLIC cxx_std_11) # Use at least C++11 for building and when linking to scitokens
 target_include_directories(SciTokens PUBLIC ${JWT_CPP_INCLUDES} "${PROJECT_SOURCE_DIR}/src" PRIVATE ${CURL_INCLUDE_DIRS} ${OPENSSL_INCLUDE_DIRS} ${LIBCRYPTO_INCLUDE_DIRS} ${SQLITE_INCLUDE_DIRS}  ${UUID_INCLUDE_DIRS})
 
@@ -53,6 +63,11 @@ target_include_directories(SciTokens PUBLIC ${JWT_CPP_INCLUDES} "${PROJECT_SOURC
 find_package(Threads REQUIRED)
 
 target_link_libraries(SciTokens PUBLIC ${OPENSSL_LIBRARIES} ${LIBCRYPTO_LIBRARIES} ${CURL_LIBRARIES} ${SQLITE_LIBRARIES} ${UUID_LIBRARIES} Threads::Threads std::atomic)
+if (SCITOKENS_HAVE_MLDSA)
+  # PUBLIC: scitokens_internal.h has inline code guarded by this macro, so
+  # everything that includes it must see the same value as the library.
+  target_compile_definitions(SciTokens PUBLIC SCITOKENS_HAVE_MLDSA=1)
+endif()
 if (UNIX)
 # pkg_check_modules fails to return an absolute path on RHEL7.  Set the
 # link directories accordingly.
@@ -81,8 +96,11 @@ target_link_libraries(scitokens-create SciTokens)
 
 
 add_executable(scitokens-generate-jwks src/generate_jwks.cpp)
-target_include_directories(scitokens-generate-jwks PRIVATE ${OPENSSL_INCLUDE_DIRS} ${LIBCRYPTO_INCLUDE_DIRS})
+target_include_directories(scitokens-generate-jwks PRIVATE ${JWT_CPP_INCLUDES} ${OPENSSL_INCLUDE_DIRS} ${LIBCRYPTO_INCLUDE_DIRS})
 target_link_libraries(scitokens-generate-jwks ${OPENSSL_LIBRARIES} ${LIBCRYPTO_LIBRARIES})
+if (SCITOKENS_HAVE_MLDSA)
+  target_compile_definitions(scitokens-generate-jwks PRIVATE SCITOKENS_HAVE_MLDSA=1)
+endif()
 
 get_directory_property(TARGETS BUILDSYSTEM_TARGETS)
 install(

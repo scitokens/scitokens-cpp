@@ -62,9 +62,20 @@ typedef enum _profile {
 /**
  * @brief Create a cryptographic key for signing tokens
  *
+ * Supported algorithms are "ES256", "RS256" and the post-quantum RFC 9964
+ * algorithms "ML-DSA-44", "ML-DSA-65" and "ML-DSA-87".  The ML-DSA
+ * algorithms require OpenSSL 3.5 or later at both build and run time; where
+ * they are unavailable this function returns NULL with an error message.
+ *
+ * For ML-DSA, the keys are checked here: the private key must parse and be
+ * a key of the named parameter set, and a non-empty public key must match
+ * it.  Private keys may be in the seed-only or the seed-and-expanded PKCS#8
+ * form.  RS256 and ES256 keys are not checked until the token is signed.
+ *
  * @param key_id Identifier for the key (used in 'kid' header)
- * @param algorithm Signing algorithm (e.g., "ES256", "RS256")
- * @param public_contents PEM-encoded public key
+ * @param algorithm Signing algorithm: "ES256", "RS256", "ML-DSA-44",
+ *        "ML-DSA-65" or "ML-DSA-87"
+ * @param public_contents PEM-encoded public key (may be empty for ML-DSA)
  * @param private_contents PEM-encoded private key
  * @param err_msg Output parameter for error messages (caller must free)
  * @return SciTokenKey handle on success, NULL on failure

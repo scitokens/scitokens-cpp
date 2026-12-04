@@ -1,4 +1,6 @@
+#include <cerrno>
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <fcntl.h>
 #include <fstream>
@@ -9,12 +11,15 @@
 #include <string>
 #include <sys/stat.h>
 #include <unistd.h>
+#include <vector>
 
 #include <openssl/bn.h>
 #include <openssl/ec.h>
+#include <openssl/err.h>
 #include <openssl/evp.h>
 #include <openssl/pem.h>
 #include <openssl/sha.h>
+#include <picojson/picojson.h>
 
 #if OPENSSL_VERSION_NUMBER >= 0x30000000L
 #include <openssl/core_names.h>
@@ -27,13 +32,18 @@ namespace {
 
 const char usage[] =
     "\n"
-    "Generate an EC key pair and output in JWKS and PEM formats.\n"
+    "Generate a signing key pair and output in JWKS and PEM formats.\n"
     "\n"
-    "Syntax: %s [--kid key_id] [--jwks jwks_file] [--private private_file] "
-    "[--public public_file]\n"
+    "Syntax: %s [--alg algorithm] [--kid key_id] [--jwks jwks_file]\n"
+    "           [--private private_file] [--public public_file]\n"
     "\n"
     " Options\n"
     "    -h | --help                    Display usage\n"
+    "    -a | --alg     <algorithm>     Signing algorithm: ES256, ML-DSA-44, "
+    "ML-DSA-65\n"
+    "                                   or ML-DSA-87 (default: \"ES256\").  "
+    "ML-DSA\n"
+    "                                   requires OpenSSL 3.5 or later.\n"
     "    -k | --kid        <key_id>     Key ID for the JWKS (default: "
     "generated from public key fingerprint)\n"
     "    -j | --jwks    <jwks_file>     Output file for JWKS (default: "
@@ -45,14 +55,16 @@ const char usage[] =
     "\n";
 
 const struct option long_options[] = {{"help", no_argument, NULL, 'h'},
+                                      {"alg", required_argument, NULL, 'a'},
                                       {"kid", required_argument, NULL, 'k'},
                                       {"jwks", required_argument, NULL, 'j'},
                                       {"private", required_argument, NULL, 'p'},
                                       {"public", required_argument, NULL, 'P'},
                                       {0, 0, 0, 0}};
 
-const char short_options[] = "hk:j:p:P:";
+const char short_options[] = "ha:k:j:p:P:";
 
+std::string g_alg = "ES256";
 std::string g_kid = ""; // Empty by default, will be generated from fingerprint
 std::string g_jwks_file = "jwks.json";
 std::string g_private_file = "private.pem";
@@ -66,6 +78,9 @@ int init_arguments(int argc, char *argv[]) {
         case 'h':
             printf(usage, argv[0]);
             exit(0);
+            break;
+        case 'a':
+            g_alg = optarg;
             break;
         case 'k':
             g_kid = optarg;
@@ -88,6 +103,14 @@ int init_arguments(int argc, char *argv[]) {
 
     if (optind != argc) {
         fprintf(stderr, "%s: invalid option -- %s\n", argv[0], argv[optind]);
+        fprintf(stderr, usage, argv[0]);
+        exit(1);
+    }
+
+    if (g_alg != "ES256" && g_alg != "ML-DSA-44" && g_alg != "ML-DSA-65" &&
+        g_alg != "ML-DSA-87") {
+        fprintf(stderr, "%s: unsupported algorithm: %s\n", argv[0],
+                g_alg.c_str());
         fprintf(stderr, usage, argv[0]);
         exit(1);
     }
@@ -237,10 +260,273 @@ std::string generate_key_id(EVP_PKEY *pkey) {
     return oss.str();
 }
 
+// Write a JWKS containing the single public key `key` to g_jwks_file.
+bool write_jwks(const picojson::object &key) {
+    picojson::array keys;
+    keys.push_back(picojson::value(key));
+    picojson::object jwks;
+    jwks["keys"] = picojson::value(keys);
+
+    std::ofstream jwks_out(g_jwks_file);
+    if (!jwks_out) {
+        fprintf(stderr, "Failed to open %s for writing\n", g_jwks_file.c_str());
+        return false;
+    }
+    jwks_out << picojson::value(jwks).serialize(true);
+    jwks_out.close();
+    if (!jwks_out) {
+        fprintf(stderr, "Failed to write %s\n", g_jwks_file.c_str());
+        return false;
+    }
+    printf("JWKS written to: %s\n", g_jwks_file.c_str());
+    return true;
+}
+
+// Write the private key PEM so that only its owner can read it.  The key is
+// written to a new 0600 temporary file in the same directory (created with
+// O_EXCL by mkstemp) through its own descriptor, flushed, and then renamed
+// over the destination.  rename() replaces the directory entry atomically
+// and never follows a symlink or writes into a hard-linked file, so an
+// existing file with wider permissions, or a link planted at the path, is
+// never written to, and a failure never leaves a partial key behind.  A
+// destination that exists but is not a regular file is refused.
+bool write_private_pem_secure(const std::string &pem) {
+    const std::string &path = g_private_file;
+    struct stat st;
+    if (lstat(path.c_str(), &st) == 0 && !S_ISREG(st.st_mode)) {
+        fprintf(stderr,
+                "Refusing to write private key: %s is not a regular file\n",
+                path.c_str());
+        return false;
+    }
+
+    std::string tmpl = path + ".XXXXXX";
+    std::vector<char> tmp_path(tmpl.begin(), tmpl.end());
+    tmp_path.push_back('\0');
+    int fd = mkstemp(tmp_path.data());
+    if (fd < 0) {
+        fprintf(stderr, "Failed to create a temporary file for %s: %s\n",
+                path.c_str(), strerror(errno));
+        return false;
+    }
+    auto fail = [&](const char *what) -> bool {
+        fprintf(stderr, "Failed to %s private key %s: %s\n", what, path.c_str(),
+                strerror(errno));
+        if (fd >= 0) {
+            close(fd);
+        }
+        unlink(tmp_path.data());
+        return false;
+    };
+
+    if (fchmod(fd, S_IRUSR | S_IWUSR) != 0) {
+        return fail("secure");
+    }
+    size_t written = 0;
+    while (written < pem.size()) {
+        ssize_t n = write(fd, pem.data() + written, pem.size() - written);
+        if (n < 0) {
+            if (errno == EINTR) {
+                continue;
+            }
+            return fail("write");
+        }
+        written += static_cast<size_t>(n);
+    }
+    if (fsync(fd) != 0) {
+        return fail("write");
+    }
+    int rc = close(fd);
+    fd = -1;
+    if (rc != 0) {
+        return fail("write");
+    }
+    if (rename(tmp_path.data(), path.c_str()) != 0) {
+        return fail("replace");
+    }
+    return true;
+}
+
+#ifdef SCITOKENS_HAVE_MLDSA
+
+struct MldsaParams {
+    const char *name;
+    size_t public_key_len;
+    unsigned char oid_last_byte; // 2.16.840.1.101.3.4.3.{17,18,19}
+};
+
+const MldsaParams g_mldsa_params[] = {{"ML-DSA-44", 1312, 0x11},
+                                      {"ML-DSA-65", 1952, 0x12},
+                                      {"ML-DSA-87", 2592, 0x13}};
+
+const MldsaParams *find_mldsa_params(const std::string &alg) {
+    for (const auto &params : g_mldsa_params) {
+        if (alg == params.name) {
+            return &params;
+        }
+    }
+    return nullptr;
+}
+
+// Encode the private key as a seed-only PKCS#8 PEM (RFC 9881), the form that
+// pyca/cryptography (and therefore the Python SciTokens tools) can load.
+// OpenSSL 3.5 writes seed + expanded key by default, so build the 54-byte DER
+// directly:
+//   SEQUENCE { INTEGER 0, SEQUENCE { OID }, OCTET STRING { [0] seed } }
+bool mldsa_seed_only_pem(EVP_PKEY *pkey, const MldsaParams &params,
+                         std::string &pem) {
+    unsigned char der[54] = {0x30, 0x34, 0x02, 0x01, 0x00, 0x30, 0x0b, 0x06,
+                             0x09, 0x60, 0x86, 0x48, 0x01, 0x65, 0x03, 0x04,
+                             0x03, 0x00, 0x04, 0x22, 0x80, 0x20};
+    const size_t seed_offset = 22;
+    der[17] = params.oid_last_byte;
+
+    size_t seed_len = 0;
+    if (EVP_PKEY_get_octet_string_param(pkey, OSSL_PKEY_PARAM_ML_DSA_SEED,
+                                        der + seed_offset, 32,
+                                        &seed_len) != 1 ||
+        seed_len != 32) {
+        OPENSSL_cleanse(der, sizeof(der));
+        fprintf(stderr, "Failed to read the %s seed\n", params.name);
+        return false;
+    }
+
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> bio(BIO_new(BIO_s_mem()),
+                                                      BIO_free_all);
+    bool ok = bio &&
+              PEM_write_bio(bio.get(), "PRIVATE KEY", "", der, sizeof(der)) > 0;
+    OPENSSL_cleanse(der, sizeof(der));
+    if (!ok) {
+        fprintf(stderr, "Failed to encode the %s private key\n", params.name);
+        return false;
+    }
+    char *mem_data = nullptr;
+    long mem_len = BIO_get_mem_data(bio.get(), &mem_data);
+    if (mem_len <= 0 || !mem_data) {
+        fprintf(stderr, "Failed to encode the %s private key\n", params.name);
+        return false;
+    }
+    pem.assign(mem_data, mem_len);
+    OPENSSL_cleanse(mem_data, mem_len);
+
+    // Check that OpenSSL reads the file back as the same key.
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> rbio(
+        BIO_new_mem_buf(pem.data(), static_cast<int>(pem.size())),
+        BIO_free_all);
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> readback(
+        rbio ? PEM_read_bio_PrivateKey(rbio.get(), nullptr, nullptr,
+                                       const_cast<char *>(""))
+             : nullptr,
+        EVP_PKEY_free);
+    if (!readback || !EVP_PKEY_is_a(readback.get(), params.name) ||
+        EVP_PKEY_eq(readback.get(), pkey) != 1) {
+        OPENSSL_cleanse(&pem[0], pem.size());
+        pem.clear();
+        fprintf(stderr, "Seed-only %s private key did not round-trip\n",
+                params.name);
+        return false;
+    }
+    return true;
+}
+
+int run_mldsa(const MldsaParams &params) {
+    std::unique_ptr<EVP_PKEY_CTX, decltype(&EVP_PKEY_CTX_free)> ctx(
+        EVP_PKEY_CTX_new_from_name(nullptr, params.name, nullptr),
+        EVP_PKEY_CTX_free);
+    EVP_PKEY *pkey = nullptr;
+    if (!ctx || EVP_PKEY_keygen_init(ctx.get()) <= 0 ||
+        EVP_PKEY_keygen(ctx.get(), &pkey) <= 0 || !pkey) {
+        EVP_PKEY_free(pkey);
+        ERR_clear_error();
+        fprintf(stderr,
+                "Failed to generate an %s key: this OpenSSL does not support "
+                "ML-DSA (OpenSSL 3.5 or later is required)\n",
+                params.name);
+        return 1;
+    }
+    std::unique_ptr<EVP_PKEY, decltype(&EVP_PKEY_free)> pkey_ptr(pkey,
+                                                                 EVP_PKEY_free);
+
+    std::string pub_raw(params.public_key_len, '\0');
+    size_t pub_len = 0;
+    if (EVP_PKEY_get_octet_string_param(
+            pkey_ptr.get(), OSSL_PKEY_PARAM_PUB_KEY,
+            reinterpret_cast<unsigned char *>(&pub_raw[0]), pub_raw.size(),
+            &pub_len) != 1 ||
+        pub_len != params.public_key_len) {
+        fprintf(stderr, "Failed to extract the %s public key\n", params.name);
+        return 1;
+    }
+    std::string pub_b64 = base64url_encode(
+        reinterpret_cast<const unsigned char *>(pub_raw.data()),
+        pub_raw.size());
+
+    std::string private_pem;
+    if (!mldsa_seed_only_pem(pkey_ptr.get(), params, private_pem)) {
+        return 1;
+    }
+
+    if (g_kid.empty()) {
+        g_kid = generate_key_id(pkey_ptr.get());
+        if (g_kid.empty()) {
+            fprintf(stderr, "Failed to generate key ID from fingerprint\n");
+            return 1;
+        }
+    }
+
+    // RFC 9964 "AKP" public key; "priv" is never written to the JWKS.
+    picojson::object key;
+    key["alg"] = picojson::value(params.name);
+    key["kty"] = picojson::value("AKP");
+    key["use"] = picojson::value("sig");
+    key["kid"] = picojson::value(g_kid);
+    key["pub"] = picojson::value(pub_b64);
+    if (!write_jwks(key)) {
+        return 1;
+    }
+
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> pub_bio(
+        BIO_new_file(g_public_file.c_str(), "w"), BIO_free_all);
+    if (!pub_bio) {
+        fprintf(stderr, "Failed to open %s for writing\n",
+                g_public_file.c_str());
+        return 1;
+    }
+    if (PEM_write_bio_PUBKEY(pub_bio.get(), pkey_ptr.get()) != 1) {
+        fprintf(stderr, "Failed to write public key\n");
+        return 1;
+    }
+    printf("Public key written to: %s\n", g_public_file.c_str());
+
+    bool wrote = write_private_pem_secure(private_pem);
+    OPENSSL_cleanse(&private_pem[0], private_pem.size());
+    if (!wrote) {
+        return 1;
+    }
+    printf("Private key written to: %s\n", g_private_file.c_str());
+    return 0;
+}
+
+#endif // SCITOKENS_HAVE_MLDSA
+
 } // namespace
 
 int main(int argc, char *argv[]) {
     if (init_arguments(argc, argv)) {
+        return 1;
+    }
+
+    if (g_alg != "ES256") {
+#ifdef SCITOKENS_HAVE_MLDSA
+        const MldsaParams *params = find_mldsa_params(g_alg);
+        if (params) {
+            return run_mldsa(*params);
+        }
+#endif
+        fprintf(stderr,
+                "%s is not supported by this build: it requires OpenSSL 3.5 "
+                "or later with ML-DSA support\n",
+                g_alg.c_str());
         return 1;
     }
 
@@ -320,27 +606,17 @@ int main(int argc, char *argv[]) {
     }
 
     // Write JWKS file
-    std::ofstream jwks_out(g_jwks_file);
-    if (!jwks_out) {
-        fprintf(stderr, "Failed to open %s for writing\n", g_jwks_file.c_str());
+    picojson::object key;
+    key["alg"] = picojson::value("ES256");
+    key["kty"] = picojson::value("EC");
+    key["use"] = picojson::value("sig");
+    key["crv"] = picojson::value("P-256");
+    key["kid"] = picojson::value(g_kid);
+    key["x"] = picojson::value(x_coord);
+    key["y"] = picojson::value(y_coord);
+    if (!write_jwks(key)) {
         return 1;
     }
-
-    jwks_out << "{\n";
-    jwks_out << "  \"keys\": [\n";
-    jwks_out << "    {\n";
-    jwks_out << "      \"alg\": \"ES256\",\n";
-    jwks_out << "      \"kty\": \"EC\",\n";
-    jwks_out << "      \"use\": \"sig\",\n";
-    jwks_out << "      \"crv\": \"P-256\",\n";
-    jwks_out << "      \"kid\": \"" << g_kid << "\",\n";
-    jwks_out << "      \"x\": \"" << x_coord << "\",\n";
-    jwks_out << "      \"y\": \"" << y_coord << "\"\n";
-    jwks_out << "    }\n";
-    jwks_out << "  ]\n";
-    jwks_out << "}\n";
-
-    printf("JWKS written to: %s\n", g_jwks_file.c_str());
 
     // Write public key PEM
     std::unique_ptr<BIO, decltype(&BIO_free_all)> pub_bio(
@@ -359,26 +635,25 @@ int main(int argc, char *argv[]) {
     printf("Public key written to: %s\n", g_public_file.c_str());
 
     // Write private key PEM with secure permissions (0600)
-    // First, create the file with restrictive permissions
-    int fd = open(g_private_file.c_str(), O_WRONLY | O_CREAT | O_TRUNC, 0600);
-    if (fd < 0) {
-        fprintf(stderr, "Failed to create %s with secure permissions\n",
-                g_private_file.c_str());
-        return 1;
-    }
-    close(fd);
-
-    std::unique_ptr<BIO, decltype(&BIO_free_all)> priv_bio(
-        BIO_new_file(g_private_file.c_str(), "w"), BIO_free_all);
-    if (!priv_bio) {
-        fprintf(stderr, "Failed to open %s for writing\n",
-                g_private_file.c_str());
-        return 1;
-    }
-
-    if (PEM_write_bio_PrivateKey(priv_bio.get(), pkey_ptr.get(), nullptr,
+    std::unique_ptr<BIO, decltype(&BIO_free_all)> priv_bio(BIO_new(BIO_s_mem()),
+                                                           BIO_free_all);
+    if (!priv_bio ||
+        PEM_write_bio_PrivateKey(priv_bio.get(), pkey_ptr.get(), nullptr,
                                  nullptr, 0, nullptr, nullptr) != 1) {
         fprintf(stderr, "Failed to write private key\n");
+        return 1;
+    }
+    char *priv_data = nullptr;
+    long priv_len = BIO_get_mem_data(priv_bio.get(), &priv_data);
+    if (priv_len <= 0 || !priv_data) {
+        fprintf(stderr, "Failed to write private key\n");
+        return 1;
+    }
+    std::string private_pem(priv_data, priv_len);
+    OPENSSL_cleanse(priv_data, priv_len);
+    bool wrote = write_private_pem_secure(private_pem);
+    OPENSSL_cleanse(&private_pem[0], private_pem.size());
+    if (!wrote) {
         return 1;
     }
 
