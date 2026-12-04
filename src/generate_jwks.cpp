@@ -263,6 +263,28 @@ std::string generate_key_id(EVP_PKEY *pkey) {
     return oss.str();
 }
 
+// Write a JWKS containing the single public key `key` to g_jwks_file.
+bool write_jwks(const picojson::object &key) {
+    picojson::array keys;
+    keys.push_back(picojson::value(key));
+    picojson::object jwks;
+    jwks["keys"] = picojson::value(keys);
+
+    std::ofstream jwks_out(g_jwks_file);
+    if (!jwks_out) {
+        fprintf(stderr, "Failed to open %s for writing\n", g_jwks_file.c_str());
+        return false;
+    }
+    jwks_out << picojson::value(jwks).serialize(true);
+    jwks_out.close();
+    if (!jwks_out) {
+        fprintf(stderr, "Failed to write %s\n", g_jwks_file.c_str());
+        return false;
+    }
+    printf("JWKS written to: %s\n", g_jwks_file.c_str());
+    return true;
+}
+
 // Write the private key PEM so that only its owner can read it.  The key is
 // written to a new 0600 temporary file in the same directory (created with
 // O_EXCL by mkstemp) through its own descriptor, flushed, and then renamed
@@ -456,29 +478,15 @@ int run_mldsa(const MldsaParams &params) {
     }
 
     // RFC 9964 "AKP" public key; "priv" is never written to the JWKS.
-    std::ofstream jwks_out(g_jwks_file);
-    if (!jwks_out) {
-        fprintf(stderr, "Failed to open %s for writing\n", g_jwks_file.c_str());
+    picojson::object key;
+    key["alg"] = picojson::value(params.name);
+    key["kty"] = picojson::value("AKP");
+    key["use"] = picojson::value("sig");
+    key["kid"] = picojson::value(g_kid);
+    key["pub"] = picojson::value(pub_b64);
+    if (!write_jwks(key)) {
         return 1;
     }
-    jwks_out << "{\n";
-    jwks_out << "  \"keys\": [\n";
-    jwks_out << "    {\n";
-    jwks_out << "      \"alg\": \"" << params.name << "\",\n";
-    jwks_out << "      \"kty\": \"AKP\",\n";
-    jwks_out << "      \"use\": \"sig\",\n";
-    jwks_out << "      \"kid\": " << picojson::value(g_kid).serialize()
-             << ",\n";
-    jwks_out << "      \"pub\": \"" << pub_b64 << "\"\n";
-    jwks_out << "    }\n";
-    jwks_out << "  ]\n";
-    jwks_out << "}\n";
-    jwks_out.close();
-    if (!jwks_out) {
-        fprintf(stderr, "Failed to write %s\n", g_jwks_file.c_str());
-        return 1;
-    }
-    printf("JWKS written to: %s\n", g_jwks_file.c_str());
 
     std::unique_ptr<BIO, decltype(&BIO_free_all)> pub_bio(
         BIO_new_file(g_public_file.c_str(), "w"), BIO_free_all);
@@ -601,28 +609,17 @@ int main(int argc, char *argv[]) {
     }
 
     // Write JWKS file
-    std::ofstream jwks_out(g_jwks_file);
-    if (!jwks_out) {
-        fprintf(stderr, "Failed to open %s for writing\n", g_jwks_file.c_str());
+    picojson::object key;
+    key["alg"] = picojson::value("ES256");
+    key["kty"] = picojson::value("EC");
+    key["use"] = picojson::value("sig");
+    key["crv"] = picojson::value("P-256");
+    key["kid"] = picojson::value(g_kid);
+    key["x"] = picojson::value(x_coord);
+    key["y"] = picojson::value(y_coord);
+    if (!write_jwks(key)) {
         return 1;
     }
-
-    jwks_out << "{\n";
-    jwks_out << "  \"keys\": [\n";
-    jwks_out << "    {\n";
-    jwks_out << "      \"alg\": \"ES256\",\n";
-    jwks_out << "      \"kty\": \"EC\",\n";
-    jwks_out << "      \"use\": \"sig\",\n";
-    jwks_out << "      \"crv\": \"P-256\",\n";
-    jwks_out << "      \"kid\": " << picojson::value(g_kid).serialize()
-             << ",\n";
-    jwks_out << "      \"x\": \"" << x_coord << "\",\n";
-    jwks_out << "      \"y\": \"" << y_coord << "\"\n";
-    jwks_out << "    }\n";
-    jwks_out << "  ]\n";
-    jwks_out << "}\n";
-
-    printf("JWKS written to: %s\n", g_jwks_file.c_str());
 
     // Write public key PEM
     std::unique_ptr<BIO, decltype(&BIO_free_all)> pub_bio(
