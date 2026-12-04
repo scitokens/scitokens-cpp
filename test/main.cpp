@@ -777,6 +777,51 @@ TEST_F(SerializeTest, ExplicitTime) {
     enforcer_destroy(enforcer);
 }
 
+// Without enforcer_set_time, an Enforcer checks exp/nbf/iat against the time
+// of each call, not the time it was created.
+TEST_F(SerializeTest, EnforcerUsesCurrentTime) {
+    char *err_msg = nullptr;
+
+    auto enforcer = enforcer_create("https://demo.scitokens.org/gtest",
+                                    &m_audiences_array[0], &err_msg);
+    ASSERT_TRUE(enforcer != nullptr) << err_msg;
+    std::unique_ptr<void, decltype(&enforcer_destroy)> enforcer_ptr(
+        enforcer, enforcer_destroy);
+
+    // The token's iat and nbf are now later than the Enforcer's creation.
+    std::this_thread::sleep_for(std::chrono::milliseconds(1100));
+
+    scitoken_set_serialize_profile(m_token.get(), SciTokenProfile::WLCG_1_0);
+    auto rv = scitoken_set_claim_string(m_token.get(), "scope",
+                                        "storage.read:/", &err_msg);
+    ASSERT_TRUE(rv == 0) << err_msg;
+    scitoken_set_lifetime(m_token.get(), 2);
+
+    char *token_value = nullptr;
+    rv = scitoken_serialize(m_token.get(), &token_value, &err_msg);
+    ASSERT_TRUE(rv == 0) << err_msg;
+    rv = scitoken_deserialize_v2(token_value, m_read_token.get(), nullptr,
+                                 &err_msg);
+    free(token_value);
+    ASSERT_TRUE(rv == 0) << err_msg;
+
+    Acl *acls = nullptr;
+    rv = enforcer_generate_acls(enforcer, m_read_token.get(), &acls, &err_msg);
+    ASSERT_TRUE(rv == 0) << err_msg;
+    ASSERT_TRUE(acls != nullptr);
+    enforcer_acl_free(acls);
+
+    // Let the token expire; the same Enforcer must now reject it.
+    std::this_thread::sleep_for(std::chrono::seconds(3));
+    acls = nullptr;
+    rv = enforcer_generate_acls(enforcer, m_read_token.get(), &acls, &err_msg);
+    ASSERT_FALSE(rv == 0);
+    ASSERT_TRUE(err_msg != nullptr);
+    EXPECT_NE(std::string(err_msg).find("expired"), std::string::npos)
+        << err_msg;
+    free(err_msg);
+}
+
 TEST_F(SerializeTest, GetExpirationErrorHandling) {
     char *err_msg = nullptr;
 
