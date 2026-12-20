@@ -673,6 +673,101 @@ TEST_F(SerializeTest, EnforcerSafelyNormalizesRequestedPathTraversal) {
     enforcer_destroy(enforcer);
 }
 
+// Callers must pass an already-decoded path.  If one passes the raw request
+// URI instead, encoded dot segments or separators would let an HTTP server
+// resolve the path outside the authorized scope, so they must be refused
+// whatever the hex case.
+TEST_F(SerializeTest, EnforcerRejectsEncodedTraversalInRequestedPath) {
+    char *err_msg = nullptr;
+
+    auto rv = scitoken_set_claim_string(
+        m_token.get(), "aud", "https://demo.scitokens.org/", &err_msg);
+    ASSERT_TRUE(rv == 0) << err_msg;
+
+    auto enforcer = enforcer_create("https://demo.scitokens.org/gtest",
+                                    &m_audiences_array[0], &err_msg);
+    ASSERT_TRUE(enforcer != nullptr) << err_msg;
+
+    rv = scitoken_set_claim_string(m_token.get(), "scope",
+                                   "read:/allowed write:/allowed", &err_msg);
+    ASSERT_TRUE(rv == 0) << err_msg;
+
+    rv = scitoken_set_claim_string(m_token.get(), "ver", "scitoken:2.0",
+                                   &err_msg);
+    ASSERT_TRUE(rv == 0) << err_msg;
+
+    char *token_value = nullptr;
+    rv = scitoken_serialize(m_token.get(), &token_value, &err_msg);
+    ASSERT_TRUE(rv == 0) << err_msg;
+    std::unique_ptr<char, decltype(&free)> token_value_ptr(token_value, free);
+
+    rv = scitoken_deserialize_v2(token_value, m_read_token.get(), nullptr,
+                                 &err_msg);
+    ASSERT_TRUE(rv == 0) << err_msg;
+    free(err_msg);
+    err_msg = nullptr;
+
+    auto expect_access = [&](const char *authz, const char *resource,
+                             bool allowed) {
+        Acl acl;
+        acl.authz = authz;
+        acl.resource = resource;
+
+        int local_rv =
+            enforcer_test(enforcer, m_read_token.get(), &acl, &err_msg);
+        if (allowed) {
+            EXPECT_EQ(local_rv, 0) << resource << ": "
+                                   << (err_msg ? err_msg : "unexpected denial");
+            EXPECT_EQ(err_msg, nullptr);
+        } else {
+            EXPECT_EQ(local_rv, -1) << resource << ": unexpected grant";
+            ASSERT_NE(err_msg, nullptr) << resource;
+            EXPECT_STREQ(err_msg, "token verification failed: 'scope' claim "
+                                  "verification failed.");
+        }
+        free(err_msg);
+        err_msg = nullptr;
+    };
+
+    // Plain paths behave as before.
+    expect_access("read", "/allowed/file.txt", true);
+    expect_access("read", "/other/secret.txt", false);
+    expect_access("read", "/allowed/../other/secret.txt", false);
+
+    // Encoded dot segments, in any hex case or mix of encoded and literal dots.
+    expect_access("read", "/allowed/%2e%2e/other/secret.txt", false);
+    expect_access("read", "/allowed/%2E%2E/other/secret.txt", false);
+    expect_access("read", "/allowed/%2E%2e/other/secret.txt", false);
+    expect_access("read", "/allowed/.%2E/other/secret.txt", false);
+    expect_access("read", "/allowed/%2E./other/secret.txt", false);
+    expect_access("read", "/allowed/%2e/file.txt", false);
+    expect_access("write", "/allowed/%2E%2E/other/planted.txt", false);
+
+    // Encoded separators.
+    expect_access("read", "/allowed/..%2Fother/secret.txt", false);
+    expect_access("read", "/allowed/..%2fother/secret.txt", false);
+    expect_access("read", "/allowed/..%5Cother/secret.txt", false);
+    expect_access("read", "/allowed/..%5cother/secret.txt", false);
+
+    // Double encoding and encoded NUL.
+    expect_access("read", "/allowed/%252e%252e/other/secret.txt", false);
+    expect_access("read", "/allowed/%252E%252E/other/secret.txt", false);
+    expect_access("read", "/allowed/%25252F/other", false);
+    expect_access("read", "/allowed/file%00.txt", false);
+
+    // Too many layers of encoding to reason about safely.
+    expect_access("read", "/allowed/%2525252525", false);
+
+    // A literal '%' or encodings that cannot change the path stay allowed.
+    expect_access("read", "/allowed/100%.txt", true);
+    expect_access("read", "/allowed/file%20name.txt", true);
+    expect_access("read", "/allowed/%2E%2Efoo", true);
+    expect_access("read", "/allowed/name%2e", true);
+    expect_access("read", "/allowed/%zz", true);
+
+    enforcer_destroy(enforcer);
+}
+
 } // namespace
 
 TEST_F(SerializeTest, DeserializeAsyncTest) {

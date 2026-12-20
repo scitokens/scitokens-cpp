@@ -912,6 +912,51 @@ bool normalize_scope_path_strict(const std::string &raw_path,
     return true;
 }
 
+/**
+ * Check whether a requested path still carries percent-encodings that an HTTP
+ * server could resolve into a different path than the one being authorized.
+ *
+ * Enforcer::test expects an already-decoded path, so a legitimate caller never
+ * passes encoded dot segments or separators.  An integration that mistakenly
+ * hands over the raw request URI would otherwise authorize, for example,
+ * "/user1/%2E%2E/user2" against a "/user1" scope while the server later serves
+ * "/user2".  Any component that decodes (in one or more passes, case
+ * insensitive) to "." or "..", or to something containing a path separator or
+ * NUL, is refused, as is a component that is still changing after the maximum
+ * number of decode passes.
+ */
+bool requested_path_has_encoded_traversal(const std::string &requested_path) {
+    constexpr size_t MAX_REQUEST_DECODE_PASSES = 4;
+
+    std::stringstream path_stream(requested_path);
+    std::string raw_component;
+    while (std::getline(path_stream, raw_component, '/')) {
+        if (raw_component.find('%') == std::string::npos) {
+            continue;
+        }
+        std::string decoded_component = raw_component;
+        bool changed = false;
+        for (size_t pass = 0; pass <= MAX_REQUEST_DECODE_PASSES; ++pass) {
+            decoded_component = percent_decode_once(decoded_component, changed);
+            if (!changed) {
+                break;
+            }
+            if (pass == MAX_REQUEST_DECODE_PASSES) {
+                // Still decoding after the allowed passes: too deeply encoded
+                // to reason about safely.
+                return true;
+            }
+            if (decoded_component == "." || decoded_component == ".." ||
+                decoded_component.find('/') != std::string::npos ||
+                decoded_component.find('\\') != std::string::npos ||
+                decoded_component.find('\0') != std::string::npos) {
+                return true;
+            }
+        }
+    }
+    return false;
+}
+
 bool path_matches_scope(const std::string &requested_path,
                         const std::string &authorized_path) {
     // Scope matching must respect path segment boundaries so "/john" does not
@@ -1530,6 +1575,12 @@ bool scitokens::Enforcer::scope_validator(const jwt::claim &claim,
         return false;
     }
     std::string scope = claim.as_string();
+    // Refuse requested paths with encoded dot segments or separators: they can
+    // resolve to a different path downstream than the one checked here.
+    if (!me->m_test_authz.empty() &&
+        requested_path_has_encoded_traversal(me->m_test_path)) {
+        return false;
+    }
     std::string requested_path = normalize_absolute_path(me->m_test_path);
     auto scope_iter = scope.begin();
     // std::cout << "Comparing scope " << scope << " against test accesses " <<
