@@ -971,6 +971,60 @@ class KeycacheTest : public ::testing::Test {
         return -1;
     }
 
+    // Check that a JWKS fetched from the live demo.scitokens.org server
+    // contains every key in `expected` with identical key material.  The
+    // live server may publish additional keys (e.g. new algorithms), so extra
+    // entries in `actual` are tolerated.
+    static ::testing::AssertionResult
+    JwksContainsKeys(const std::string &expected, const std::string &actual) {
+        picojson::value expected_val, actual_val;
+        std::string err = picojson::parse(expected_val, expected);
+        if (!err.empty()) {
+            return ::testing::AssertionFailure()
+                   << "Failed to parse expected JWKS: " << err;
+        }
+        err = picojson::parse(actual_val, actual);
+        if (!err.empty()) {
+            return ::testing::AssertionFailure()
+                   << "Failed to parse actual JWKS: " << err << "\n"
+                   << actual;
+        }
+        if (!actual_val.is<picojson::object>() ||
+            !actual_val.contains("keys") ||
+            !actual_val.get("keys").is<picojson::array>()) {
+            return ::testing::AssertionFailure()
+                   << "Actual JWKS has no 'keys' array:\n"
+                   << actual;
+        }
+        const auto &actual_keys = actual_val.get("keys").get<picojson::array>();
+        const auto &expected_keys =
+            expected_val.get("keys").get<picojson::array>();
+        for (const auto &expected_key : expected_keys) {
+            const auto &kid = expected_key.get("kid").to_str();
+            const picojson::value *match = nullptr;
+            for (const auto &actual_key : actual_keys) {
+                if (actual_key.is<picojson::object>() &&
+                    actual_key.contains("kid") &&
+                    actual_key.get("kid").to_str() == kid) {
+                    match = &actual_key;
+                    break;
+                }
+            }
+            if (!match) {
+                return ::testing::AssertionFailure()
+                       << "Key '" << kid << "' missing from JWKS:\n"
+                       << actual;
+            }
+            if (!(*match == expected_key)) {
+                return ::testing::AssertionFailure()
+                       << "Key '" << kid
+                       << "' differs.\nExpected: " << expected_key.serialize()
+                       << "\nActual:   " << match->serialize();
+            }
+        }
+        return ::testing::AssertionSuccess();
+    }
+
     // Several tests change the keycache intervals; restore them so a later
     // test (e.g. LoadJwksTest after RefreshExpiredTest) doesn't run with an
     // expiration interval of 0 and see its cached keys expire mid-test.
@@ -996,8 +1050,10 @@ class KeycacheTest : public ::testing::Test {
                                 original_expiration_interval, &err_msg);
     }
 
-    // Reference copy of the keys at https://demo.scitokens.org/oauth2/certs;
-    // may need to be updated periodically.
+    // Reference copy of the RS256 and ES256 keys at
+    // https://demo.scitokens.org/oauth2/certs; may need to be updated
+    // periodically.  The live server may publish additional keys, so tests
+    // that fetch from it use JwksContainsKeys() rather than exact equality.
     std::string demo_scitokens =
         "{\"keys\":[{\"alg\":\"RS256\",\"e\":\"AQAB\",\"kid\":\"key-rs256\","
         "\"kty\":\"RSA\",\"n\":\"uGDGTLXnqh3mfopjys6sFUBvFl3F4Qt6NEYphq_u_"
@@ -1031,7 +1087,7 @@ TEST_F(KeycacheTest, RefreshTest) {
     std::string output_jwks_str(output_jwks);
     free(output_jwks);
 
-    EXPECT_EQ(demo_scitokens, output_jwks_str);
+    EXPECT_TRUE(JwksContainsKeys(demo_scitokens, output_jwks_str));
 }
 
 TEST_F(KeycacheTest, RefreshInvalid) {
@@ -1475,7 +1531,9 @@ TEST_F(KeycacheTest, LoadJwksTriggersRefreshWhenStale) {
         err_msg = nullptr;
     }
 
-    EXPECT_EQ(demo_scitokens, jwks_str);
+    // The refreshed JWKS comes from the live server, which may publish
+    // additional keys beyond those in demo_scitokens.
+    EXPECT_TRUE(JwksContainsKeys(demo_scitokens, jwks_str));
 
     // Verify next_update moved forward (refresh occurred)
     char *metadata_after = nullptr;
