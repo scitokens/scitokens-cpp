@@ -357,6 +357,14 @@ void enforcer_acl_free(Acl *acls);
 /**
  * @brief Test if a token grants access for a specific ACL
  *
+ * `acl->resource` must be the path exactly as it will be accessed, already
+ * percent-decoded (for HTTP, decode the request path before calling this;
+ * do not pass the raw request URI).  The enforcer collapses literal "." and
+ * ".." segments but does not decode the path.  As a safeguard, access is
+ * denied for any path with a percent-encoded component that decodes to "."
+ * or "..", or to a '/', '\\' or NUL, since a server could resolve such a
+ * path outside the authorized scope.
+ *
  * @param enf Enforcer to use
  * @param sci Token to test
  * @param acl ACL to test against
