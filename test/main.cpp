@@ -1145,14 +1145,14 @@ class ConfigStringGuard {
     bool m_had_prev{false};
 };
 
-std::string hash_prefix(const std::string &issuer) {
+std::string issuer_hash(const std::string &issuer) {
     unsigned char hash[SHA256_DIGEST_LENGTH];
     SHA256(reinterpret_cast<const unsigned char *>(issuer.data()),
            issuer.size(), hash);
 
     std::ostringstream oss;
     oss << std::hex << std::setfill('0');
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
         oss << std::setw(2) << static_cast<int>(hash[i]);
     }
     return oss.str();
@@ -1542,8 +1542,9 @@ TEST_F(KeycacheTest, DirectoryCacheLookup) {
     ASSERT_TRUE(cache_dir.valid());
 
     std::string issuer = "https://directory.example";
-    auto prefix = hash_prefix(issuer);
-    std::string cache_path = cache_dir.path() + "/" + prefix + ".0";
+    auto hash = issuer_hash(issuer);
+    std::string cache_path = cache_dir.path() + "/" + hash;
+    EXPECT_EQ(hash.size(), 64u);
 
     auto now = static_cast<int64_t>(time(nullptr));
     std::string jwks_payload = "{\"keys\":[{\"kid\":\"dir\",\"kty\":\"RSA\"}]}";
@@ -1557,7 +1558,7 @@ TEST_F(KeycacheTest, DirectoryCacheLookup) {
 
     char *err_msg = nullptr;
     char *jwks = nullptr;
-    auto rv = keycache_get_cached_jwks(issuer.c_str(), &jwks, &err_msg);
+    auto rv = keycache_load_jwks(issuer.c_str(), &jwks, &err_msg);
     ASSERT_TRUE(rv == 0) << err_msg;
     ASSERT_TRUE(jwks != nullptr);
     std::string jwks_str(jwks);
@@ -1578,17 +1579,18 @@ TEST_F(KeycacheTest, CacheFileMergesObjects) {
     std::string jwks_one = "{\"keys\":[{\"kid\":\"one\",\"kty\":\"EC\"}]}";
     std::string jwks_two = "{\"keys\":[{\"kid\":\"two\",\"kty\":\"EC\"}]}";
 
-    auto obj_one = make_cache_object(issuer, jwks_one, now + 1000, now + 10);
-    auto obj_two = make_cache_object(issuer, jwks_two, now + 2000, now + 20);
+    auto obj_one = make_cache_object(issuer, jwks_one, now + 1000, now - 10);
+    auto obj_two = make_cache_object(issuer, jwks_two, now + 2000, now - 20);
     write_file(cache_file, obj_one + "\n" + obj_two);
 
     EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
     ConfigStringGuard cache_home_guard("keycache.cache_home",
                                        cache_dir.path() + "/sqlite_home");
 
     char *err_msg = nullptr;
     char *jwks = nullptr;
-    auto rv = keycache_get_cached_jwks(issuer.c_str(), &jwks, &err_msg);
+    auto rv = keycache_load_jwks(issuer.c_str(), &jwks, &err_msg);
     ASSERT_TRUE(rv == 0) << err_msg;
     ASSERT_TRUE(jwks != nullptr);
     std::string jwks_str(jwks);
@@ -1597,6 +1599,38 @@ TEST_F(KeycacheTest, CacheFileMergesObjects) {
         free(err_msg);
 
     EXPECT_EQ(get_first_kid(jwks_str), "two");
+}
+
+TEST_F(KeycacheTest, CacheFileStopsAtNonWhitespaceOutsideObject) {
+    SecureTempDir cache_dir("jwks_cache_stop_");
+    ASSERT_TRUE(cache_dir.valid());
+    std::string cache_file = cache_dir.path() + "/cache.json";
+
+    std::string issuer = "https://file-stop.example";
+    auto now = static_cast<int64_t>(time(nullptr));
+    std::string jwks_one = "{\"keys\":[{\"kid\":\"one\",\"kty\":\"EC\"}]}";
+    std::string jwks_two = "{\"keys\":[{\"kid\":\"two\",\"kty\":\"EC\"}]}";
+    auto obj_one = make_cache_object(issuer, jwks_one, now + 1000);
+    auto obj_two = make_cache_object(issuer, jwks_two, now + 2000);
+    write_file(cache_file, obj_one + "\nnot-json\n" + obj_two);
+
+    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
+    ConfigStringGuard cache_home_guard("keycache.cache_home",
+                                       cache_dir.path() + "/sqlite_home");
+
+    char *err_msg = nullptr;
+    char *jwks = nullptr;
+    auto rv = keycache_load_jwks(issuer.c_str(), &jwks, &err_msg);
+    ASSERT_EQ(rv, 0) << err_msg;
+    ASSERT_NE(jwks, nullptr);
+    std::string jwks_str(jwks);
+    free(jwks);
+    if (err_msg) {
+        free(err_msg);
+    }
+
+    EXPECT_EQ(get_first_kid(jwks_str), "one");
 }
 
 TEST_F(KeycacheTest, SystemCacheBeatsDatabase) {
@@ -1621,9 +1655,10 @@ TEST_F(KeycacheTest, SystemCacheBeatsDatabase) {
     auto obj = make_cache_object(issuer, sys_jwks, now + 3600, now + 100);
     write_file(cache_file, obj);
     EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
 
     char *jwks = nullptr;
-    rv = keycache_get_cached_jwks(issuer.c_str(), &jwks, &err_msg);
+    rv = keycache_load_jwks(issuer.c_str(), &jwks, &err_msg);
     ASSERT_TRUE(rv == 0) << err_msg;
     ASSERT_TRUE(jwks != nullptr);
     std::string jwks_str(jwks);
@@ -1645,21 +1680,61 @@ TEST_F(KeycacheTest, ExpiredSystemCacheIgnored) {
     auto obj = make_cache_object(issuer, jwks_payload, now - 10, now - 20);
     write_file(cache_file, obj);
 
-    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
     ConfigStringGuard cache_home_guard("keycache.cache_home",
                                        cache_dir.path() + "/sqlite_home");
 
     char *err_msg = nullptr;
+    std::string db_jwks = "{\"keys\":[{\"kid\":\"db\",\"kty\":\"RSA\"}]}";
+    auto rv = keycache_set_jwks(issuer.c_str(), db_jwks.c_str(), &err_msg);
+    ASSERT_EQ(rv, 0) << err_msg;
+    if (err_msg) {
+        free(err_msg);
+        err_msg = nullptr;
+    }
+
+    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
     char *jwks = nullptr;
-    auto rv = keycache_get_cached_jwks(issuer.c_str(), &jwks, &err_msg);
-    ASSERT_TRUE(rv == 0) << err_msg;
-    ASSERT_TRUE(jwks != nullptr);
+    rv = keycache_load_jwks(issuer.c_str(), &jwks, &err_msg);
+    ASSERT_EQ(rv, 0) << err_msg;
+    ASSERT_NE(jwks, nullptr);
     std::string jwks_str(jwks);
     free(jwks);
     if (err_msg)
         free(err_msg);
 
-    EXPECT_EQ(get_first_kid(jwks_str), "");
+    EXPECT_EQ(get_first_kid(jwks_str), "db");
+}
+
+TEST_F(KeycacheTest, SystemCacheIgnoresNextUpdateExtension) {
+    SecureTempDir cache_dir("jwks_cache_next_update_");
+    ASSERT_TRUE(cache_dir.valid());
+    std::string cache_file = cache_dir.path() + "/cache.json";
+
+    std::string issuer = "https://next-update.example";
+    auto now = static_cast<int64_t>(time(nullptr));
+    std::string jwks_payload =
+        "{\"keys\":[{\"kid\":\"valid\",\"kty\":\"RSA\"}]}";
+    auto obj = make_cache_object(issuer, jwks_payload, now + 3600, now - 20);
+    write_file(cache_file, obj);
+
+    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
+    ConfigStringGuard cache_home_guard("keycache.cache_home",
+                                       cache_dir.path() + "/sqlite_home");
+
+    char *err_msg = nullptr;
+    char *jwks = nullptr;
+    auto rv = keycache_load_jwks(issuer.c_str(), &jwks, &err_msg);
+    ASSERT_EQ(rv, 0) << err_msg;
+    ASSERT_NE(jwks, nullptr);
+    std::string jwks_str(jwks);
+    free(jwks);
+    if (err_msg) {
+        free(err_msg);
+    }
+
+    EXPECT_EQ(get_first_kid(jwks_str), "valid");
 }
 
 TEST_F(KeycacheTest, LoadJwksTest) {

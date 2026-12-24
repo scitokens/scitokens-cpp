@@ -432,15 +432,15 @@ picojson::value loadFixtureJwks() {
     return jwks_val;
 }
 
-// Compute the system cache filename prefix (first 4 bytes of SHA256)
-std::string issuerHashPrefix(const std::string &issuer) {
+// Compute the system cache filename (full SHA256 digest)
+std::string issuerHash(const std::string &issuer) {
     unsigned char hash[SHA256_DIGEST_LENGTH];
     SHA256(reinterpret_cast<const unsigned char *>(issuer.data()),
            issuer.size(), hash);
 
     std::ostringstream oss;
     oss << std::hex << std::setfill('0');
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
         oss << std::setw(2) << static_cast<int>(hash[i]);
     }
     return oss.str();
@@ -1349,8 +1349,8 @@ TEST_F(IntegrationTest, SystemCacheDirExpiredFallsBackToWeb) {
 
     SecureTempDir system_cache_dir("system_cache_dir_");
     ASSERT_TRUE(system_cache_dir.valid());
-    auto prefix = issuerHashPrefix(issuer_url_);
-    std::string cache_file = system_cache_dir.path() + "/" + prefix + ".0";
+    auto hash = issuerHash(issuer_url_);
+    std::string cache_file = system_cache_dir.path() + "/" + hash;
 
     auto jwks_val = loadFixtureJwks();
     auto now = std::time(nullptr);

@@ -57,26 +57,14 @@ struct CacheLocationInfo {
 
 enum class CacheLookupResult { Found, NotFound, ParseError, Expired };
 
-bool json_to_int64(const picojson::value &val, int64_t &out) {
-    if (val.is<int64_t>()) {
-        out = val.get<int64_t>();
-        return true;
-    }
-    if (val.is<double>()) {
-        out = static_cast<int64_t>(std::floor(val.get<double>()));
-        return true;
-    }
-    return false;
-}
-
-std::string issuer_hash_prefix(const std::string &issuer) {
+std::string issuer_hash(const std::string &issuer) {
     unsigned char hash[SHA256_DIGEST_LENGTH];
     SHA256(reinterpret_cast<const unsigned char *>(issuer.data()),
            issuer.size(), hash);
 
     std::ostringstream oss;
     oss << std::hex << std::setfill('0');
-    for (int i = 0; i < 4; i++) {
+    for (int i = 0; i < SHA256_DIGEST_LENGTH; i++) {
         oss << std::setw(2) << static_cast<int>(hash[i]);
     }
     return oss.str();
@@ -95,7 +83,8 @@ bool extract_json_objects(const std::string &content,
             break;
         }
         if (content[idx] != '{') {
-            break; // Non-whitespace outside JSON terminates parsing
+            // Non-whitespace outside JSON stops parsing; later data is ignored.
+            return true;
         }
 
         size_t start = idx;
@@ -164,8 +153,12 @@ CacheLookupResult parse_cache_object_for_issuer(const picojson::value &val,
         return CacheLookupResult::ParseError;
     }
 
-    int64_t expiration;
-    if (!json_to_int64(exp_it->second, expiration)) {
+    double expiration_time;
+    if (exp_it->second.is<int64_t>()) {
+        expiration_time = static_cast<double>(exp_it->second.get<int64_t>());
+    } else if (exp_it->second.is<double>()) {
+        expiration_time = exp_it->second.get<double>();
+    } else {
         return CacheLookupResult::ParseError;
     }
 
@@ -174,22 +167,13 @@ CacheLookupResult parse_cache_object_for_issuer(const picojson::value &val,
         return CacheLookupResult::ParseError;
     }
 
-    if (now > expiration) {
+    // next_update is an implementation-specific extension, not part of the
+    // system cache format. Honor an entry until its required expiration time.
+    keys = jwks_it->second;
+    next_update = static_cast<int64_t>(std::ceil(expiration_time));
+    if (static_cast<double>(now) > expiration_time) {
         return CacheLookupResult::Expired;
     }
-
-    int64_t nu_value = expiration - DEFAULT_NEXT_UPDATE_OFFSET_S;
-    auto nu_it = entry_obj.find("next_update");
-    if (nu_it != entry_obj.end()) {
-        int64_t tmp;
-        if (!json_to_int64(nu_it->second, tmp)) {
-            return CacheLookupResult::ParseError;
-        }
-        nu_value = tmp;
-    }
-
-    keys = jwks_it->second;
-    next_update = nu_value;
     return CacheLookupResult::Found;
 }
 
@@ -211,8 +195,8 @@ CacheLookupResult parse_cache_file_for_issuer(const std::string &path,
     if (!extract_json_objects(content, objects)) {
         return CacheLookupResult::ParseError;
     }
-
     CacheLookupResult status = CacheLookupResult::NotFound;
+    bool expired_seen = false;
     for (const auto &obj_str : objects) {
         picojson::value val;
         std::string err = picojson::parse(val, obj_str);
@@ -226,41 +210,11 @@ CacheLookupResult parse_cache_file_for_issuer(const std::string &path,
             return res;
         }
         if (res == CacheLookupResult::Found) {
+            // Later JSON objects override earlier entries for an issuer.
             status = CacheLookupResult::Found;
-        } else if (res == CacheLookupResult::Expired &&
-                   status == CacheLookupResult::NotFound) {
+            expired_seen = false;
+        } else if (res == CacheLookupResult::Expired) {
             status = CacheLookupResult::Expired;
-        }
-    }
-
-    return status;
-}
-
-CacheLookupResult parse_cache_dir_for_issuer(const std::string &dir,
-                                             const std::string &issuer,
-                                             int64_t now, picojson::value &keys,
-                                             int64_t &next_update) {
-    bool expired_seen = false;
-    auto prefix = issuer_hash_prefix(issuer);
-    for (int idx = 0;; idx++) {
-        std::ostringstream fname;
-        fname << dir << "/" << prefix << "." << idx;
-
-        struct stat st;
-        if (stat(fname.str().c_str(), &st) != 0) {
-            break; // First missing file terminates search
-        }
-        if (!S_ISREG(st.st_mode)) {
-            continue;
-        }
-
-        auto res = parse_cache_file_for_issuer(fname.str(), issuer, now, keys,
-                                               next_update);
-        if (res == CacheLookupResult::Found ||
-            res == CacheLookupResult::ParseError) {
-            return res;
-        }
-        if (res == CacheLookupResult::Expired) {
             expired_seen = true;
         }
     }
@@ -268,7 +222,20 @@ CacheLookupResult parse_cache_dir_for_issuer(const std::string &dir,
     if (expired_seen) {
         return CacheLookupResult::Expired;
     }
-    return CacheLookupResult::NotFound;
+    return status;
+}
+
+CacheLookupResult parse_cache_dir_for_issuer(const std::string &dir,
+                                             const std::string &issuer,
+                                             int64_t now, picojson::value &keys,
+                                             int64_t &next_update) {
+    const std::string path = dir + "/" + issuer_hash(issuer);
+    struct stat st;
+    if (stat(path.c_str(), &st) != 0 || !S_ISREG(st.st_mode)) {
+        return CacheLookupResult::NotFound;
+    }
+
+    return parse_cache_file_for_issuer(path, issuer, now, keys, next_update);
 }
 
 bool get_public_keys_from_system_cache(const std::string &issuer, int64_t now,
