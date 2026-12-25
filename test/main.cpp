@@ -1933,6 +1933,33 @@ TEST_F(KeycacheTest, SystemCacheMissingKeyIdFallsBackToKeycache) {
     EXPECT_EQ(load_first_kid(issuer), "new");
 }
 
+TEST_F(KeycacheTest, SystemCacheMetadata) {
+    SecureTempDir cache_dir("jwks_cache_metadata_");
+    ASSERT_TRUE(cache_dir.valid());
+    std::string cache_file = cache_dir.path() + "/cache.json";
+    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
+    ConfigStringGuard cache_home_guard("keycache.cache_home",
+                                       cache_dir.path() + "/sqlite_home");
+
+    std::string issuer = "https://metadata.example";
+    auto expiration = static_cast<int64_t>(time(nullptr)) + 3600;
+    write_file(cache_file,
+               make_cache_object(issuer, "{\"keys\":[{\"kid\":\"sys\"}]}",
+                                 expiration));
+
+    char *err_msg = nullptr;
+    char *metadata = nullptr;
+    ASSERT_EQ(keycache_get_jwks_metadata(issuer.c_str(), &metadata, &err_msg),
+              0)
+        << err_msg;
+    std::unique_ptr<char, decltype(&free)> metadata_ptr(metadata, free);
+    picojson::value root;
+    ASSERT_EQ(picojson::parse(root, std::string(metadata)), "");
+    EXPECT_EQ(root.get("expires").get<double>(), expiration);
+    EXPECT_EQ(root.get("next_update").get<double>(), expiration);
+}
+
 TEST_F(KeycacheTest, LoadJwksTest) {
     // Test load API - should return cached JWKS without triggering refresh
     char *err_msg = nullptr;

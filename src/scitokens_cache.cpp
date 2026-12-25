@@ -336,9 +336,6 @@ bool get_public_keys_from_system_cache(const std::string &issuer,
             if (!loc.admin_override && !jwks_has_key_id(found_keys, kid)) {
                 return false;
             }
-            auto &stats = scitokens::internal::MonitoringStats::instance()
-                              .get_issuer_stats(issuer);
-            stats.inc_system_cache_hit();
             keys = std::move(found_keys);
             next_update = found_next_update;
             return true;
@@ -611,6 +608,9 @@ bool scitokens::Validator::get_public_keys_from_db(
     bool expired_hit = false;
     if (get_public_keys_from_system_cache(issuer, kid, now, keys, next_update,
                                           expired_hit)) {
+        scitokens::internal::MonitoringStats::instance()
+            .get_issuer_stats(issuer)
+            .inc_system_cache_hit();
         return true;
     }
 
@@ -949,6 +949,18 @@ std::string scitokens::Validator::get_jwks_metadata(const std::string &issuer) {
     auto now = std::time(NULL);
     int64_t next_update = -1;
     int64_t expires = -1;
+
+    // The system cache takes precedence over the database, so describe its
+    // entry if there is one.  It is used until it expires.
+    picojson::value keys;
+    bool expired_hit = false;
+    if (get_public_keys_from_system_cache(issuer, "", now, keys, expires,
+                                          expired_hit)) {
+        picojson::object metadata_obj;
+        metadata_obj["expires"] = picojson::value(expires);
+        metadata_obj["next_update"] = picojson::value(expires);
+        return picojson::value(metadata_obj).serialize();
+    }
 
     // Get the metadata from database without expiry check
     auto location = resolve_cache_location();

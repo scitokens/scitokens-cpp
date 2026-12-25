@@ -1396,7 +1396,7 @@ class Validator {
     static std::string load_jwks(const std::string &issuer);
 
     /**
-     * Get metadata for a cached JWKS entry.
+     * Get metadata for a cached JWKS entry in the system cache or keycache.
      * Returns a JSON string with expires, next_update, and extra fields.
      * Throws exception if issuer not found in cache.
      */

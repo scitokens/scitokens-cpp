@@ -423,6 +423,17 @@ int scitoken_status_get_max_fd(const SciTokenStatus *status, int *max_fd,
  * API for explicity managing the key cache.
  *
  * This manipulates the keycache for the current eUID.
+ *
+ * The library also reads, but never writes, the system JWKS cache defined by
+ * the WLCG standard <https://zenodo.org/records/18392301>.  An unexpired entry
+ * there takes precedence over the keycache.  This means that
+ * keycache_refresh_jwks, keycache_set_jwks and keycache_delete_jwks can succeed
+ * without changing which keys are used for an issuer.  In particular, to stop
+ * trusting a compromised key, remove it from the system cache as well.
+ *
+ * If a token's key ID is not in the system cache entry, the keycache and then
+ * the issuer are consulted.  The exception is an entry in /etc/jwks, which is
+ * reserved for system administrator overrides and is always final.
  */
 
 /**
@@ -489,6 +500,8 @@ int keycache_load_jwks(const char *issuer, char **jwks, char **err_msg);
  * - `metadata` is an output variable set to a JSON string containing:
  *   - "expires": expiration time (Unix epoch seconds)
  *   - "next_update": next update time (Unix epoch seconds)
+ * - If the system JWKS cache has an unexpired entry for the issuer, that entry
+ *   is described.  It is used until it expires, so both times are the same.
  * - If the issuer does not exist in the cache, returns an error.
  */
 int keycache_get_jwks_metadata(const char *issuer, char **metadata,
@@ -611,6 +624,11 @@ int scitoken_config_get_str(const char *key, char **output, char **err_msg);
  * - expired_keys: count of times keys expired before refresh completed
  * - failed_refreshes: count of failed key refresh attempts (used cached keys)
  * - stale_key_uses: count of times keys were used past their next_update time
+ * - system_cache_hits: count of lookups answered by the system JWKS cache
+ * - system_cache_expired: count of web fetches needed because the system JWKS
+ *   cache entry had expired
+ * - system_cache_parse_errors: count of times a system JWKS cache file was
+ *   skipped because it could not be parsed
  *
  * Failed issuer lookups (under "failed_issuer_lookups" key):
  * - Per unknown issuer: count and total_time_s of failed lookup attempts
