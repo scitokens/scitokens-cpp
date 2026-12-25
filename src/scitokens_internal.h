@@ -1420,9 +1420,16 @@ class Validator {
     get_public_keys_from_web(const std::string &issuer, unsigned timeout);
     static std::unique_ptr<AsyncStatus>
     get_public_keys_from_web_continue(std::unique_ptr<AsyncStatus> status);
+
+    /**
+     * Look up the unexpired JWKS for an issuer in the system JWKS cache and
+     * then the SQLite keycache.  If `kid` is given, a system cache entry
+     * without that key is skipped, unless it is an administrator override.
+     */
     static bool get_public_keys_from_db(const std::string issuer, int64_t now,
                                         picojson::value &keys,
-                                        int64_t &next_update);
+                                        int64_t &next_update,
+                                        const std::string &kid = "");
     static bool store_public_keys(const std::string &issuer,
                                   const picojson::value &keys,
                                   int64_t next_update, int64_t expires);

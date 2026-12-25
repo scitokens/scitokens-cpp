@@ -1214,6 +1214,53 @@ std::string load_first_kid(const std::string &issuer) {
     return get_first_kid(jwks);
 }
 
+// Get the JWKS holding a single PEM-encoded public EC key.
+std::string make_ec_jwks(const std::string &kid, const char *public_pem) {
+    const char *issuer = "https://make-ec-jwks.example";
+    char *err_msg = nullptr;
+    char *jwks = nullptr;
+    if (scitoken_store_public_ec_key(issuer, kid.c_str(), public_pem,
+                                     &err_msg) != 0 ||
+        keycache_get_cached_jwks(issuer, &jwks, &err_msg) != 0) {
+        free(err_msg);
+        return "";
+    }
+    std::string result(jwks);
+    free(jwks);
+    return result;
+}
+
+// Sign a token with the given key and verify it.  Returns an empty string if
+// the token is accepted and the error message otherwise.
+std::string verify_ec_token(const std::string &issuer, const std::string &kid,
+                            const char *public_pem, const char *private_pem) {
+    char *err_msg = nullptr;
+    std::unique_ptr<void, decltype(&scitoken_key_destroy)> key(
+        scitoken_key_create(kid.c_str(), "ES256", public_pem, private_pem,
+                            &err_msg),
+        scitoken_key_destroy);
+    std::unique_ptr<void, decltype(&scitoken_destroy)> token(
+        scitoken_create(key.get()), scitoken_destroy);
+    char *value = nullptr;
+    if (!token ||
+        scitoken_set_claim_string(token.get(), "iss", issuer.c_str(),
+                                  &err_msg) != 0 ||
+        scitoken_serialize(token.get(), &value, &err_msg) != 0) {
+        free(err_msg);
+        return "failed to create token";
+    }
+    std::unique_ptr<char, decltype(&free)> value_ptr(value, free);
+
+    SciToken result = nullptr;
+    int rv = scitoken_deserialize(value, &result, nullptr, &err_msg);
+    std::unique_ptr<char, decltype(&free)> err_ptr(err_msg, free);
+    if (rv != 0) {
+        return err_msg && *err_msg ? err_msg : "unknown error";
+    }
+    scitoken_destroy(result);
+    return "";
+}
+
 // Return a per-issuer monitoring counter, or -1 if it is not present.
 int64_t get_issuer_counter(const std::string &issuer, const std::string &name) {
     char *err_msg = nullptr;
@@ -1842,6 +1889,46 @@ TEST_F(KeycacheTest, CacheFileFarFutureExpiration) {
                                "{\"keys\":[{\"kid\":\"sys\"}]}}}");
 
     EXPECT_EQ(load_first_kid(issuer), "sys");
+}
+
+// A key published after the system cache was written must be found in the
+// keycache, while keys the system cache does have are still served from it.
+TEST_F(KeycacheTest, SystemCacheMissingKeyIdFallsBackToKeycache) {
+    SecureTempDir cache_dir("jwks_cache_rotation_");
+    ASSERT_TRUE(cache_dir.valid());
+    std::string cache_file = cache_dir.path() + "/cache.json";
+    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
+    ConfigStringGuard cache_home_guard("keycache.cache_home",
+                                       cache_dir.path() + "/sqlite_home");
+
+    std::string issuer = "https://rotation.example";
+    auto now = static_cast<int64_t>(time(nullptr));
+    auto old_jwks = make_ec_jwks("old", ec_public);
+    ASSERT_FALSE(old_jwks.empty());
+    write_file(cache_file, make_cache_object(issuer, old_jwks, now + 3600));
+
+    char *err_msg = nullptr;
+    ASSERT_EQ(scitoken_store_public_ec_key(issuer.c_str(), "new", ec_public_2,
+                                           &err_msg),
+              0)
+        << err_msg;
+
+    scitoken_reset_monitoring_stats(&err_msg);
+    EXPECT_EQ(verify_ec_token(issuer, "old", ec_public, ec_private), "");
+    EXPECT_EQ(get_issuer_counter(issuer, "system_cache_hits"), 1);
+    EXPECT_EQ(verify_ec_token(issuer, "new", ec_public_2, ec_private_2), "");
+    EXPECT_EQ(get_issuer_counter(issuer, "system_cache_hits"), 1);
+
+    // A key ID that nobody has published is still rejected.
+    EXPECT_EQ(verify_ec_token(issuer, "bogus", ec_public, ec_private),
+              "Key ID is not published by the issuer.");
+
+    // An entry without any keys does not hide the keycache either.
+    write_file(cache_file,
+               make_cache_object(issuer, "{\"keys\":[]}", now + 3600));
+    EXPECT_EQ(verify_ec_token(issuer, "new", ec_public_2, ec_private_2), "");
+    EXPECT_EQ(load_first_kid(issuer), "new");
 }
 
 TEST_F(KeycacheTest, LoadJwksTest) {

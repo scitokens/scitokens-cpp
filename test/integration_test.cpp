@@ -1328,6 +1328,65 @@ TEST_F(IntegrationTest, SystemCacheFileHitAndCounters) {
     }
 }
 
+// A key ID that is missing from the system cache is looked up at the issuer,
+// but repeated requests for unknown key IDs must not cause repeated downloads.
+TEST_F(IntegrationTest, SystemCacheMissingKeyIdFallsBackToWebOnce) {
+    char *err_msg = nullptr;
+    scitoken_reset_monitoring_stats(&err_msg);
+
+    SecureTempDir temp_dir("system_cache_rotation_");
+    ASSERT_TRUE(temp_dir.valid());
+    ASSERT_EQ(scitoken_config_set_str("keycache.cache_home",
+                                      (temp_dir.path() + "/home").c_str(),
+                                      &err_msg),
+              0);
+
+    // The system cache only knows a key that the issuer no longer uses.
+    std::string cache_file = temp_dir.path() + "/cache.json";
+    picojson::value jwks;
+    ASSERT_EQ(picojson::parse(
+                  jwks, std::string("{\"keys\":[{\"kid\":\"retired\"}]}")),
+              "");
+    auto now = std::time(nullptr);
+    writeSystemCacheFile(cache_file, issuer_url_, jwks, now + 3600, now + 1800);
+    setenv("JWKS_CACHE_FILE", cache_file.c_str(), 1);
+    unsetenv("JWKS_CACHE_DIR");
+
+    auto verify = [&](const std::string &kid) {
+        char *err = nullptr;
+        std::unique_ptr<void, decltype(&scitoken_key_destroy)> key(
+            scitoken_key_create(kid.c_str(), "ES256", public_key_.c_str(),
+                                private_key_.c_str(), &err),
+            scitoken_key_destroy);
+        std::unique_ptr<void, decltype(&scitoken_destroy)> token(
+            scitoken_create(key.get()), scitoken_destroy);
+        scitoken_set_claim_string(token.get(), "iss", issuer_url_.c_str(),
+                                  &err);
+        char *value = nullptr;
+        scitoken_serialize(token.get(), &value, &err);
+        std::unique_ptr<char, decltype(&free)> value_ptr(value, free);
+        SciToken result = nullptr;
+        int rv = scitoken_deserialize(value, &result, nullptr, &err);
+        std::unique_ptr<char, decltype(&free)> err_ptr(err, free);
+        if (rv == 0) {
+            scitoken_destroy(result);
+        }
+        return rv == 0;
+    };
+
+    EXPECT_FALSE(verify("bogus-1"));
+    EXPECT_FALSE(verify("bogus-2"));
+    EXPECT_TRUE(verify("test-key-1"));
+    EXPECT_FALSE(verify("bogus-3"));
+
+    auto stats = getCurrentMonitoringStats().getIssuerStats(issuer_url_);
+    EXPECT_EQ(stats.successful_key_lookups, 1u);
+    EXPECT_EQ(stats.system_cache_hits, 0u);
+
+    unsetenv("JWKS_CACHE_FILE");
+    scitoken_config_set_str("keycache.cache_home", "", &err_msg);
+}
+
 TEST_F(IntegrationTest, SystemCacheDirExpiredFallsBackToWeb) {
     char *err_msg = nullptr;
 

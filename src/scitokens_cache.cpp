@@ -250,7 +250,28 @@ CacheLookupResult parse_cache_dir_for_issuer(const std::string &dir,
     return parse_cache_file_for_issuer(path, issuer, now, keys, next_update);
 }
 
-bool get_public_keys_from_system_cache(const std::string &issuer, int64_t now,
+// Check whether a JWKS can be used to look up a key ID.  An empty key ID means
+// the caller did not ask for a specific key, so any key will do.
+bool jwks_has_key_id(const picojson::value &jwks, const std::string &kid) {
+    const auto &keys = jwks.get("keys");
+    if (!keys.is<picojson::array>()) {
+        return false;
+    }
+    const auto &keys_array = keys.get<picojson::array>();
+    if (kid.empty()) {
+        return !keys_array.empty();
+    }
+    for (const auto &key : keys_array) {
+        if (key.is<picojson::object>() && key.get("kid").is<std::string>() &&
+            key.get("kid").get<std::string>() == kid) {
+            return true;
+        }
+    }
+    return false;
+}
+
+bool get_public_keys_from_system_cache(const std::string &issuer,
+                                       const std::string &kid, int64_t now,
                                        picojson::value &keys,
                                        int64_t &next_update,
                                        bool &expired_hit) {
@@ -260,6 +281,9 @@ bool get_public_keys_from_system_cache(const std::string &issuer, int64_t now,
     struct Location {
         enum class Type { Dir, File } type;
         std::string path;
+        // Set for locations the standard reserves for system administrator
+        // overrides; other locations are copies of what the issuer publishes.
+        bool admin_override;
     };
 
     std::vector<Location> search_order;
@@ -267,17 +291,18 @@ bool get_public_keys_from_system_cache(const std::string &issuer, int64_t now,
     const char *env_file = getenv("JWKS_CACHE_FILE");
 
     if (env_dir && strlen(env_dir) > 0) {
-        search_order.push_back({Location::Type::Dir, env_dir});
+        search_order.push_back({Location::Type::Dir, env_dir, false});
     }
     if (env_file && strlen(env_file) > 0) {
-        search_order.push_back({Location::Type::File, env_file});
+        search_order.push_back({Location::Type::File, env_file, false});
     }
 
-    search_order.push_back({Location::Type::Dir, "/etc/jwks"});
-    search_order.push_back({Location::Type::File, "/etc/jwks/cache.json"});
-    search_order.push_back({Location::Type::Dir, "/var/cache/jwks"});
+    search_order.push_back({Location::Type::Dir, "/etc/jwks", true});
     search_order.push_back(
-        {Location::Type::File, "/var/cache/jwks/cache.json"});
+        {Location::Type::File, "/etc/jwks/cache.json", true});
+    search_order.push_back({Location::Type::Dir, "/var/cache/jwks", false});
+    search_order.push_back(
+        {Location::Type::File, "/var/cache/jwks/cache.json", false});
 
     for (const auto &loc : search_order) {
         struct stat st;
@@ -303,6 +328,14 @@ bool get_public_keys_from_system_cache(const std::string &issuer, int64_t now,
         }
 
         if (res == CacheLookupResult::Found) {
+            // The issuer may have published a new key since this copy was
+            // made.  The standard says to stop searching the system caches
+            // here, but the keycache and the issuer can still be consulted.
+            // Entries from an administrator are final, so that a key left out
+            // of an override stays rejected.
+            if (!loc.admin_override && !jwks_has_key_id(found_keys, kid)) {
+                return false;
+            }
             auto &stats = scitokens::internal::MonitoringStats::instance()
                               .get_issuer_stats(issuer);
             stats.inc_system_cache_hit();
@@ -575,9 +608,10 @@ int remove_issuer_entry(sqlite3 *db, const std::string &issuer,
 bool scitokens::Validator::get_public_keys_from_db(const std::string issuer,
                                                    int64_t now,
                                                    picojson::value &keys,
-                                                   int64_t &next_update) {
+                                                   int64_t &next_update,
+                                                   const std::string &kid) {
     bool expired_hit = false;
-    if (get_public_keys_from_system_cache(issuer, now, keys, next_update,
+    if (get_public_keys_from_system_cache(issuer, kid, now, keys, next_update,
                                           expired_hit)) {
         return true;
     }
