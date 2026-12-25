@@ -62,6 +62,8 @@ if( NOT SCITOKENS_EXTERNAL_GTEST )
     add_dependencies(scitokens-integration-test gtest)
 endif()
 target_link_libraries(scitokens-integration-test SciTokens "${LIBGTEST}" pthread)
+# integration_test.cpp uses OpenSSL to compute system cache file names.
+target_include_directories(scitokens-integration-test PRIVATE ${LIBCRYPTO_INCLUDE_DIRS})
 
 # Integration test fixture - setup
 add_test(
