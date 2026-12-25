@@ -605,22 +605,17 @@ int remove_issuer_entry(sqlite3 *db, const std::string &issuer,
 
 } // namespace
 
-bool scitokens::Validator::get_public_keys_from_db(const std::string issuer,
-                                                   int64_t now,
-                                                   picojson::value &keys,
-                                                   int64_t &next_update,
-                                                   const std::string &kid) {
+bool scitokens::Validator::get_public_keys_from_db(
+    const std::string issuer, int64_t now, picojson::value &keys,
+    int64_t &next_update, const std::string &kid, bool *system_cache_expired) {
     bool expired_hit = false;
     if (get_public_keys_from_system_cache(issuer, kid, now, keys, next_update,
                                           expired_hit)) {
         return true;
     }
 
-    if (expired_hit) {
-        auto &stats =
-            scitokens::internal::MonitoringStats::instance().get_issuer_stats(
-                issuer);
-        stats.inc_system_cache_expired();
+    if (system_cache_expired) {
+        *system_cache_expired = expired_hit;
     }
 
     auto location = resolve_cache_location();
@@ -919,16 +914,22 @@ std::string scitokens::Validator::load_jwks(const std::string &issuer) {
     auto now = std::time(NULL);
     picojson::value jwks;
     int64_t next_update;
+    bool system_cache_expired = false;
 
     try {
         // Try to get from cache
-        if (get_public_keys_from_db(issuer, now, jwks, next_update)) {
+        if (get_public_keys_from_db(issuer, now, jwks, next_update, "",
+                                    &system_cache_expired)) {
             // Check if refresh is needed (expired based on next_update)
             if (now <= next_update) {
                 // Still valid, return cached version
                 return jwks.serialize();
             }
             // Past next_update, need to refresh
+        } else if (system_cache_expired) {
+            internal::MonitoringStats::instance()
+                .get_issuer_stats(issuer)
+                .inc_system_cache_expired();
         }
     } catch (const NegativeCacheHitException &) {
         // Negative cache hit - return empty keys

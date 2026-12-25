@@ -1226,8 +1226,10 @@ Validator::get_public_key_pem(const std::string &issuer, const std::string &kid,
 
         // Check again if keys are now in DB (another thread may have fetched
         // them while we were waiting for the lock)
+        bool system_cache_expired = false;
         if (get_public_keys_from_db(issuer, now, result->m_keys,
-                                    result->m_next_update, kid)) {
+                                    result->m_next_update, kid,
+                                    &system_cache_expired)) {
             // Keys are now available, use them
             result->m_continue_fetch = false;
             result->m_do_store = false;
@@ -1235,6 +1237,9 @@ Validator::get_public_key_pem(const std::string &issuer, const std::string &kid,
             // Lock released here - no need to hold it
         } else {
             // Still no keys, fetch them from the web
+            if (system_cache_expired) {
+                issuer_stats.inc_system_cache_expired();
+            }
             result = get_public_keys_from_web(
                 issuer, internal::SimpleCurlGet::default_timeout);
 

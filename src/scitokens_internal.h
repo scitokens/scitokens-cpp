@@ -1425,11 +1425,14 @@ class Validator {
      * Look up the unexpired JWKS for an issuer in the system JWKS cache and
      * then the SQLite keycache.  If `kid` is given, a system cache entry
      * without that key is skipped, unless it is an administrator override.
+     * If `system_cache_expired` is given, it is set to whether an expired
+     * system cache entry was passed over.
      */
     static bool get_public_keys_from_db(const std::string issuer, int64_t now,
                                         picojson::value &keys,
                                         int64_t &next_update,
-                                        const std::string &kid = "");
+                                        const std::string &kid = "",
+                                        bool *system_cache_expired = nullptr);
     static bool store_public_keys(const std::string &issuer,
                                   const picojson::value &keys,
                                   int64_t next_update, int64_t expires);

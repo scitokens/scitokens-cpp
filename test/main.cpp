@@ -1782,6 +1782,8 @@ TEST_F(KeycacheTest, ExpiredSystemCacheIgnored) {
         free(err_msg);
 
     EXPECT_EQ(get_first_kid(jwks_str), "db");
+    // The keycache had the keys, so no web fallback was required.
+    EXPECT_LE(get_issuer_counter(issuer, "system_cache_expired"), 0);
 }
 
 TEST_F(KeycacheTest, SystemCacheIgnoresNextUpdateExtension) {
