@@ -5,10 +5,12 @@
 #include <cstring>
 #include <fstream>
 #include <iomanip>
+#include <limits>
 #include <memory>
 #include <mutex>
 #include <sstream>
 #include <string>
+#include <utility>
 #include <vector>
 
 #include <pwd.h>
@@ -169,11 +171,16 @@ CacheLookupResult parse_cache_object_for_issuer(const picojson::value &val,
 
     // next_update is an implementation-specific extension, not part of the
     // system cache format. Honor an entry until its required expiration time.
-    keys = jwks_it->second;
-    next_update = static_cast<int64_t>(std::ceil(expiration_time));
     if (static_cast<double>(now) > expiration_time) {
         return CacheLookupResult::Expired;
     }
+    keys = jwks_it->second;
+    // Clamp far-future values; converting an out-of-range double is undefined.
+    const double max_time =
+        static_cast<double>(std::numeric_limits<int64_t>::max());
+    next_update = expiration_time >= max_time
+                      ? std::numeric_limits<int64_t>::max()
+                      : static_cast<int64_t>(std::ceil(expiration_time));
     return CacheLookupResult::Found;
 }
 
@@ -199,8 +206,13 @@ CacheLookupResult parse_cache_file_for_issuer(const std::string &path,
     bool expired_seen = false;
     for (const auto &obj_str : objects) {
         picojson::value val;
-        std::string err = picojson::parse(val, obj_str);
-        if (!err.empty()) {
+        try {
+            if (!picojson::parse(val, obj_str).empty()) {
+                return CacheLookupResult::ParseError;
+            }
+        } catch (const std::exception &) {
+            // picojson throws, rather than returning an error, for numbers
+            // that do not fit in a double.
             return CacheLookupResult::ParseError;
         }
 
@@ -274,29 +286,37 @@ bool get_public_keys_from_system_cache(const std::string &issuer, int64_t now,
         }
 
         CacheLookupResult res = CacheLookupResult::NotFound;
+        picojson::value found_keys;
+        int64_t found_next_update = 0;
         if (loc.type == Location::Type::Dir) {
             if (!S_ISDIR(st.st_mode)) {
                 continue;
             }
-            res = parse_cache_dir_for_issuer(loc.path, issuer, now, keys,
-                                             next_update);
+            res = parse_cache_dir_for_issuer(loc.path, issuer, now, found_keys,
+                                             found_next_update);
         } else {
             if (!S_ISREG(st.st_mode)) {
                 continue;
             }
-            res = parse_cache_file_for_issuer(loc.path, issuer, now, keys,
-                                              next_update);
+            res = parse_cache_file_for_issuer(loc.path, issuer, now, found_keys,
+                                              found_next_update);
         }
 
         if (res == CacheLookupResult::Found) {
             auto &stats = scitokens::internal::MonitoringStats::instance()
                               .get_issuer_stats(issuer);
             stats.inc_system_cache_hit();
+            keys = std::move(found_keys);
+            next_update = found_next_update;
             return true;
         }
         if (res == CacheLookupResult::ParseError) {
-            throw scitokens::JsonException("Failed to parse JWKS cache at " +
-                                           loc.path);
+            // Only a valid entry ends the search, so one corrupt file must not
+            // prevent the remaining locations, the keycache or the issuer's
+            // web endpoint from being used.  Count it so it can be noticed.
+            scitokens::internal::MonitoringStats::instance()
+                .get_issuer_stats(issuer)
+                .inc_system_cache_parse_error();
         }
         if (res == CacheLookupResult::Expired) {
             expired_hit = true;
@@ -557,13 +577,9 @@ bool scitokens::Validator::get_public_keys_from_db(const std::string issuer,
                                                    picojson::value &keys,
                                                    int64_t &next_update) {
     bool expired_hit = false;
-    try {
-        if (get_public_keys_from_system_cache(issuer, now, keys, next_update,
-                                              expired_hit)) {
-            return true;
-        }
-    } catch (const JsonException &) {
-        throw;
+    if (get_public_keys_from_system_cache(issuer, now, keys, next_update,
+                                          expired_hit)) {
+        return true;
     }
 
     if (expired_hit) {

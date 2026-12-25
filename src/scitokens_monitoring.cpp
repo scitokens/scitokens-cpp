@@ -145,6 +145,9 @@ std::string MonitoringStats::get_json() const {
         issuer_obj["system_cache_expired"] =
             picojson::value(static_cast<int64_t>(
                 stats.system_cache_expired.load(std::memory_order_relaxed)));
+        issuer_obj["system_cache_parse_errors"] = picojson::value(
+            static_cast<int64_t>(stats.system_cache_parse_errors.load(
+                std::memory_order_relaxed)));
 
         std::string sanitized_issuer = sanitize_issuer_for_json(issuer);
         issuers_obj[sanitized_issuer] = picojson::value(issuer_obj);

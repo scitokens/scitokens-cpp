@@ -1201,6 +1201,37 @@ void write_file(const std::string &path, const std::string &content) {
     ofs << content;
 }
 
+// Load the JWKS for an issuer and return its first key ID, or the error.
+std::string load_first_kid(const std::string &issuer) {
+    char *err_msg = nullptr;
+    char *jwks = nullptr;
+    int rv = keycache_load_jwks(issuer.c_str(), &jwks, &err_msg);
+    std::unique_ptr<char, decltype(&free)> err_ptr(err_msg, free);
+    std::unique_ptr<char, decltype(&free)> jwks_ptr(jwks, free);
+    if (rv != 0) {
+        return std::string("error: ") + (err_msg ? err_msg : "");
+    }
+    return get_first_kid(jwks);
+}
+
+// Return a per-issuer monitoring counter, or -1 if it is not present.
+int64_t get_issuer_counter(const std::string &issuer, const std::string &name) {
+    char *err_msg = nullptr;
+    char *json = nullptr;
+    int rv = scitoken_get_monitoring_json(&json, &err_msg);
+    std::unique_ptr<char, decltype(&free)> err_ptr(err_msg, free);
+    std::unique_ptr<char, decltype(&free)> json_ptr(json, free);
+    picojson::value root;
+    if (rv != 0 || !picojson::parse(root, std::string(json)).empty()) {
+        return -1;
+    }
+    const auto &stats = root.get("issuers").get(issuer);
+    if (!stats.is<picojson::object>() || !stats.contains(name)) {
+        return -1;
+    }
+    return static_cast<int64_t>(stats.get(name).get<double>());
+}
+
 } // namespace
 
 TEST_F(KeycacheTest, RefreshTest) {
@@ -1735,6 +1766,82 @@ TEST_F(KeycacheTest, SystemCacheIgnoresNextUpdateExtension) {
     }
 
     EXPECT_EQ(get_first_kid(jwks_str), "valid");
+}
+
+TEST_F(KeycacheTest, MalformedCacheFileFallsBackToKeycache) {
+    SecureTempDir cache_dir("jwks_cache_malformed_");
+    ASSERT_TRUE(cache_dir.valid());
+    std::string cache_file = cache_dir.path() + "/cache.json";
+    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
+    ConfigStringGuard cache_home_guard("keycache.cache_home",
+                                       cache_dir.path() + "/sqlite_home");
+
+    std::string issuer = "https://malformed.example";
+    std::string other = "https://other.example";
+    auto now = static_cast<int64_t>(time(nullptr));
+    std::string db_jwks = "{\"keys\":[{\"kid\":\"db\",\"kty\":\"RSA\"}]}";
+    std::string sys_jwks = "{\"keys\":[{\"kid\":\"sys\",\"kty\":\"RSA\"}]}";
+    auto valid = make_cache_object(issuer, sys_jwks, now + 3600);
+
+    char *err_msg = nullptr;
+    ASSERT_EQ(keycache_set_jwks(issuer.c_str(), db_jwks.c_str(), &err_msg), 0)
+        << err_msg;
+
+    const std::vector<std::pair<std::string, std::string>> cases = {
+        {"truncated object", valid + "\n{\"" + other + "\": {"},
+        {"syntax error", "{\"" + other + "\": tru}\n" + valid},
+        {"out-of-range number",
+         "{\"" + other + "\": {\"expiration\": 1e999, \"jwks\": " + sys_jwks +
+             "}}\n" + valid},
+        {"entry is not an object", "{\"" + issuer + "\": []}"},
+        {"entry has no expiration",
+         "{\"" + issuer + "\": {\"jwks\": " + sys_jwks + "}}"},
+    };
+    for (const auto &test_case : cases) {
+        SCOPED_TRACE(test_case.first);
+        write_file(cache_file, test_case.second);
+        scitoken_reset_monitoring_stats(&err_msg);
+        EXPECT_EQ(load_first_kid(issuer), "db");
+        EXPECT_EQ(get_issuer_counter(issuer, "system_cache_parse_errors"), 1);
+        EXPECT_EQ(get_issuer_counter(issuer, "system_cache_hits"), 0);
+    }
+}
+
+TEST_F(KeycacheTest, MalformedCacheFileContinuesToNextLocation) {
+    SecureTempDir cache_dir("jwks_cache_next_location_");
+    ASSERT_TRUE(cache_dir.valid());
+    std::string cache_file = cache_dir.path() + "/cache.json";
+    EnvGuard env_dir("JWKS_CACHE_DIR", cache_dir.path());
+    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    ConfigStringGuard cache_home_guard("keycache.cache_home",
+                                       cache_dir.path() + "/sqlite_home");
+
+    std::string issuer = "https://next-location.example";
+    auto now = static_cast<int64_t>(time(nullptr));
+    std::string sys_jwks = "{\"keys\":[{\"kid\":\"sys\",\"kty\":\"RSA\"}]}";
+    write_file(cache_dir.path() + "/" + issuer_hash(issuer), "{\"");
+    write_file(cache_file, make_cache_object(issuer, sys_jwks, now + 3600));
+
+    EXPECT_EQ(load_first_kid(issuer), "sys");
+}
+
+TEST_F(KeycacheTest, CacheFileFarFutureExpiration) {
+    SecureTempDir cache_dir("jwks_cache_far_future_");
+    ASSERT_TRUE(cache_dir.valid());
+    std::string cache_file = cache_dir.path() + "/cache.json";
+    EnvGuard env_file("JWKS_CACHE_FILE", cache_file);
+    EnvGuard env_dir("JWKS_CACHE_DIR", "");
+    ConfigStringGuard cache_home_guard("keycache.cache_home",
+                                       cache_dir.path() + "/sqlite_home");
+
+    // Larger than an int64_t, but still a valid JSON number.
+    std::string issuer = "https://far-future.example";
+    write_file(cache_file, "{\"" + issuer +
+                               "\": {\"expiration\": 1e300, \"jwks\": "
+                               "{\"keys\":[{\"kid\":\"sys\"}]}}}");
+
+    EXPECT_EQ(load_first_kid(issuer), "sys");
 }
 
 TEST_F(KeycacheTest, LoadJwksTest) {

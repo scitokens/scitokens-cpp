@@ -279,6 +279,7 @@ struct IssuerStats {
     // System cache statistics
     std::atomic<uint64_t> system_cache_hits{0};
     std::atomic<uint64_t> system_cache_expired{0};
+    std::atomic<uint64_t> system_cache_parse_errors{0};
 
     // Background refresh statistics (tracked by background thread)
     std::atomic<uint64_t> background_successful_refreshes{0};
@@ -332,6 +333,9 @@ struct IssuerStats {
     }
     void inc_system_cache_expired() {
         system_cache_expired.fetch_add(1, std::memory_order_relaxed);
+    }
+    void inc_system_cache_parse_error() {
+        system_cache_parse_errors.fetch_add(1, std::memory_order_relaxed);
     }
 
     // Time setters that accept std::chrono::duration (use relaxed ordering)
